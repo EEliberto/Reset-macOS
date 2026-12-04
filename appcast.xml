@@ -6,25 +6,25 @@
     <description>Reset! Sparkle appcast</description>
     <language>zh-Hans</language>
     <item>
-      <title>Version 261022</title>
-      <pubDate>Thu, 22 Oct 2026 00:18:56 +0000</pubDate>
-      <sparkle:version>20261022</sparkle:version>
-      <sparkle:shortVersionString>261022</sparkle:shortVersionString>
+      <title>Version 261204</title>
+      <pubDate>Fri, 04 Dec 2026 13:32:15 +0000</pubDate>
+      <sparkle:version>20261204</sparkle:version>
+      <sparkle:shortVersionString>261204</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
       <description><![CDATA[<body>
   <h2>感谢你使用 Reset!</h2>
-  <p>版本号 261022 进行了如下更新和修复：</p>
+  <p>版本号 261204 进行了如下更新和修复：</p>
   <ol>
-    <li>将 Claude Code 统一显示为 Claude，并修复仅安装 Claude 桌面版时被误判为未安装的问题。</li>
-    <li>新增“需订阅”提示；区分免费方案与缺少登录信息的情况，避免将未登录用户误判为未订阅。</li>
+    <li>修复 Gemini 无法读取最新额度的问题。关闭 Antigravity 工作区后，有效缓存会标记为“上次读取”，过期后自动隐藏。</li>
+    <li>简化 Gemini 额度显示，并按账号实际可用的模型分组展示 Claude 额度。</li>
   </ol>
   <p>Reset! 致力于为你的智能体使用带来更好的体验。如果你在使用 Reset! 时遇到任何问题，请在 GitHub 提交 Issue。</p>
 </body>]]></description>
       <enclosure
-        url="https://github.com/EEliberto/Reset-macOS/releases/download/v261022/Reset-261022.zip"
-        length="4351257"
+        url="https://github.com/EEliberto/Reset-macOS/releases/download/v261204/Reset-261204.zip"
+        length="4289061"
         type="application/octet-stream"
-        sparkle:edSignature="bqb7fTI0t+yiuxiYoFdjAujl7iZ8ad+T58dN1XZYnhFJg4TNaaHx9zMo1KMj9nRvli6HihqyGltVMAlngzlGDw==" />
+        sparkle:edSignature="Eod/rRv+3lROH7YXFU3EfLgvu5U57rTJ0JuWV0FuLDLqdahlGpIyWyF1AJCoV1Ld5bglg4Mf8tgMLWhEaucZAg==" />
     </item>
   </channel>
 </rss>

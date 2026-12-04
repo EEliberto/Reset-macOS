@@ -33,7 +33,7 @@ ZIP_NAME="Reset-${VERSION}.zip"
 ZIP="$UPDATES/$ZIP_NAME"
 KEY_FILE="$ROOT/Secrets/sparkle_ed25519"
 SPARKLE_TOOLS="$ROOT/tools/sparkle/bin"
-RELEASE_NOTES="$ROOT/RELEASE_NOTES_${VERSION}.md"
+RELEASE_NOTES="$UPDATES/Reset-${VERSION}.md"
 
 echo "==> Version ${VERSION}  Tag ${TAG}"
 
@@ -93,9 +93,8 @@ hdiutil create -ov -volname "Reset!" -srcfolder "$STAGE" -format UDZO "$DMG"
 hdiutil verify "$DMG"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
 
-NOTES_HTML="$ROOT/RELEASE_NOTES_${VERSION}.html"
+NOTES_HTML="$UPDATES/Reset-${VERSION}.html"
 if [[ ! -f "$NOTES_HTML" ]]; then
-  NOTES_HTML="$UPDATES/Reset-${VERSION}.html"
   cat > "$NOTES_HTML" <<EOF
 <!DOCTYPE html>
 <html lang="zh-Hans">
@@ -144,25 +143,22 @@ cat > "$ROOT/appcast.xml" <<EOF
 </rss>
 EOF
 
-if [[ -f "$RELEASE_NOTES" ]]; then
-  NOTES_FILE="$RELEASE_NOTES"
-else
-  NOTES_FILE="$UPDATES/Reset-${VERSION}.md"
-  printf '# Reset! %s\n\n功能改进与问题修复。\n' "$VERSION" > "$NOTES_FILE"
+if [[ ! -f "$RELEASE_NOTES" ]]; then
+  printf '# Reset! %s\n\n功能改进与问题修复。\n' "$VERSION" > "$RELEASE_NOTES"
 fi
 
 echo "==> Publishing GitHub Release ${TAG}"
 cp -f "$DMG" "$ROOT/Reset!.dmg"
 if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
   gh release upload "$TAG" "$DMG" "$ZIP" "$ROOT/appcast.xml" -R "$REPO" --clobber
-  gh release edit "$TAG" -R "$REPO" --title "Reset! ${VERSION}" --notes-file "$NOTES_FILE" --latest
+  gh release edit "$TAG" -R "$REPO" --title "Reset! ${VERSION}" --notes-file "$RELEASE_NOTES" --latest
 else
   gh release create "$TAG" "$DMG" "$ZIP" "$ROOT/appcast.xml" \
     -R "$REPO" \
     --target "$(git rev-parse HEAD)" \
     --latest \
     --title "Reset! ${VERSION}" \
-    --notes-file "$NOTES_FILE"
+    --notes-file "$RELEASE_NOTES"
 fi
 
 echo "==> Done"

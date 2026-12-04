@@ -130,6 +130,7 @@ enum ProviderKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
 
 enum AgentState: String, Codable, Sendable {
     case connected
+    case cached
     case installed
     case needsLogin
     case needsSubscription
@@ -140,6 +141,7 @@ enum AgentState: String, Codable, Sendable {
     var title: String {
         switch self {
         case .connected: "已连接"
+        case .cached: "上次读取"
         case .installed: "已安装"
         case .needsLogin: "需要登录"
         case .needsSubscription: "需订阅"
@@ -267,6 +269,7 @@ struct ProviderUsage: Codable, Equatable, Sendable {
     var monthly: QuotaWindow?
     var capturedAt: Date
     var groups: [QuotaGroup] = []
+    var isCached: Bool? = nil
     var aiCredits: Double? = nil
     var subscriptionTier: String? = nil
     var api: QuotaWindow? = nil

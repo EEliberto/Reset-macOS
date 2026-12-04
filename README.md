@@ -8,7 +8,7 @@
   <p>
     <a href="https://github.com/EEliberto/Reset-macOS/releases/latest"><strong>下载 Reset!</strong></a>
     &nbsp;&nbsp;·&nbsp;&nbsp;
-    <a href="RELEASE_NOTES_261022.md">查看新功能</a>
+    <a href="https://github.com/EEliberto/Reset-macOS/releases/latest">查看新功能</a>
   </p>
   <p><sub>需要 macOS 26 或更高版本。</sub></p>
   <br>

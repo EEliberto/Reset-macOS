@@ -30,6 +30,10 @@ struct AgentDetector: Sendable {
         case .chatGPT, .claudeCode, .cursor, .googleAntigravity:
             do {
                 let usage = try await usageReader.read(for: provider)
+                if usage.isCached == true {
+                    return AgentStatus(provider: provider, state: .cached, executable: path, usage: usage,
+                                       detail: usage.capturedAt.formatted(date: .abbreviated, time: .shortened))
+                }
                 return AgentStatus(provider: provider, state: .connected, executable: path, usage: usage, detail: "已读取实时额度")
             } catch let error as UsageReadError {
                 switch error {

@@ -297,63 +297,26 @@ struct QuotaCard: View {
 }
 
 
-private func antigravityGroupOrder(_ lhs: QuotaGroup, _ rhs: QuotaGroup) -> Bool {
-    func rank(_ name: String) -> Int {
-        name == "Gemini Models" ? 0 : name == "Claude and GPT models" ? 1 : 2
-    }
-    return rank(lhs.name) < rank(rhs.name)
-}
-
 private struct AntigravityCompactQuotaList: View {
     let groups: [QuotaGroup]
 
-    private var gemini: QuotaGroup? {
-        groups.first { $0.name.localizedCaseInsensitiveContains("gemini") }
-    }
-
-    private var thirdParty: QuotaGroup? {
-        groups.first { !$0.name.localizedCaseInsensitiveContains("gemini") }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
-            // Keep each shared model pool together so its short and long windows
-            // can be understood as a single quota at a glance.
-            if let window = gemini?.fiveHour {
-                AntigravityCompactQuotaRow(
-                    groupName: "Gemini models",
-                    quotaName: "5 小时内额度",
-                    window: window,
-                    gradient: [.blue, .cyan]
-                )
-            }
-            if let window = gemini?.sevenDay {
-                AntigravityCompactQuotaRow(
-                    groupName: "Gemini models",
-                    quotaName: "一周额度",
-                    window: window,
-                    gradient: [.blue, .cyan]
-                )
-            }
-            if (gemini?.fiveHour != nil || gemini?.sevenDay != nil),
-               (thirdParty?.fiveHour != nil || thirdParty?.sevenDay != nil) {
-                Divider().opacity(0.5)
-            }
-            if let window = thirdParty?.fiveHour {
-                AntigravityCompactQuotaRow(
-                    groupName: "Claude/ChatGPT models",
-                    quotaName: "5 小时内额度",
-                    window: window,
-                    gradient: thirdPartyGradient
-                )
-            }
-            if let window = thirdParty?.sevenDay {
-                AntigravityCompactQuotaRow(
-                    groupName: "Claude/ChatGPT models",
-                    quotaName: "一周额度",
-                    window: window,
-                    gradient: thirdPartyGradient
-                )
+            ForEach(groups) { group in
+                if group.id != groups.first?.id {
+                    Divider().opacity(0.5)
+                }
+                let isGemini = ["gemini", "gemini models"].contains(group.name.lowercased())
+                let label = isGemini ? nil : group.name
+                let gradient = isGemini ? [Color.blue, .cyan] : thirdPartyGradient
+                if let window = group.fiveHour {
+                    AntigravityCompactQuotaRow(groupName: label, quotaName: "5 小时内额度",
+                                               window: window, gradient: gradient)
+                }
+                if let window = group.sevenDay {
+                    AntigravityCompactQuotaRow(groupName: label, quotaName: "一周额度",
+                                               window: window, gradient: gradient)
+                }
             }
         }
     }
@@ -383,7 +346,7 @@ private struct AntigravityCreditsRow: View {
 }
 
 private struct AntigravityCompactQuotaRow: View {
-    let groupName: String
+    let groupName: String?
     let quotaName: String
     let window: QuotaWindow
     let gradient: [Color]
@@ -391,16 +354,18 @@ private struct AntigravityCompactQuotaRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(groupName)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(gradient.first ?? .blue)
-                    .lineLimit(1)
+                if let groupName {
+                    Text(groupName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(gradient.first ?? .blue)
+                        .lineLimit(1)
+                }
                 Text(quotaName)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Text("剩余 \(Int(window.remaining))%")
+                Text("剩余 \(Int(window.remaining.rounded()))%")
                     .font(.caption.weight(.bold).monospacedDigit())
                     .foregroundStyle(window.remaining < 20 ? .red : gradient.last ?? .blue)
                     .fixedSize()
@@ -414,7 +379,7 @@ private struct AntigravityCompactQuotaRow: View {
                             startPoint: .leading,
                             endPoint: .trailing
                         ))
-                        .frame(width: max(5, proxy.size.width * window.remaining / 100))
+                        .frame(width: proxy.size.width * window.remaining / 100)
                 }
             }
             .frame(height: 8)
@@ -475,6 +440,7 @@ private struct StatusPill: View {
     private var symbol: String {
         switch state {
         case .connected: "checkmark.circle.fill"
+        case .cached: "clock"
         case .installed: "checkmark.circle"
         case .needsLogin: "person.crop.circle.badge.exclamationmark"
         case .needsSubscription: "creditcard"

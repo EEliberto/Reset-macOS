@@ -217,17 +217,17 @@ final class AppModel: ObservableObject {
     var menuUsageFraction: Double {
         guard let activeProvider else { return 0 }
         if let usage = statuses.first(where: { $0.provider == activeProvider })?.usage {
-            return menuFraction(for: usage)
+            return usage.isCached == true ? 0 : menuFraction(for: usage)
         }
-        guard statuses.isEmpty else { return 0 }
+        guard statuses.isEmpty, activeProvider != .googleAntigravity else { return 0 }
         let cache = UserDefaults.standard.dictionary(forKey: Self.menuUsageCacheKey) as? [String: Double]
         return max(0, min(1, cache?[activeProvider.rawValue] ?? 0))
     }
 
     var menuUsageIsKnown: Bool {
         guard let activeProvider else { return false }
-        if statuses.first(where: { $0.provider == activeProvider })?.usage != nil { return true }
-        guard statuses.isEmpty else { return false }
+        if let usage = statuses.first(where: { $0.provider == activeProvider })?.usage { return usage.isCached != true }
+        guard statuses.isEmpty, activeProvider != .googleAntigravity else { return false }
         let cache = UserDefaults.standard.dictionary(forKey: Self.menuUsageCacheKey) as? [String: Double]
         return cache?[activeProvider.rawValue] != nil
     }
@@ -235,9 +235,9 @@ final class AppModel: ObservableObject {
     var menuUsageUsesAPI: Bool {
         guard let activeProvider else { return false }
         if let usage = statuses.first(where: { $0.provider == activeProvider })?.usage {
-            return isUsingAPI(usage)
+            return usage.isCached != true && isUsingAPI(usage)
         }
-        guard statuses.isEmpty else { return false }
+        guard statuses.isEmpty, activeProvider != .googleAntigravity else { return false }
         let cache = UserDefaults.standard.dictionary(forKey: Self.menuAPICacheKey) as? [String: Bool]
         return cache?[activeProvider.rawValue] ?? false
     }
@@ -293,7 +293,7 @@ final class AppModel: ObservableObject {
             let hasExhaustedPool = usage.groups.contains {
                 ($0.fiveHour?.remaining ?? 0) <= 0 && ($0.sevenDay?.remaining ?? 0) <= 0
             }
-            return hasExhaustedPool && (usage.apiActive == true
+            return hasExhaustedPool && usage.displayableAICredits != nil && (usage.apiActive == true
                 || UserDefaults.standard.bool(forKey: Self.antigravityCreditsActiveKey))
         }
         let includedUnavailable = (usage.fiveHour?.remaining ?? 0) <= 0
@@ -456,7 +456,7 @@ final class AppModel: ObservableObject {
         let hasExhaustedPool = new.groups.contains {
             ($0.fiveHour?.remaining ?? 0) <= 0 && ($0.sevenDay?.remaining ?? 0) <= 0
         }
-        guard hasExhaustedPool else {
+        guard hasExhaustedPool, new.displayableAICredits != nil else {
             UserDefaults.standard.set(false, forKey: Self.antigravityCreditsActiveKey)
             new.apiActive = false
             statuses[index].usage = new
@@ -539,7 +539,7 @@ final class AppModel: ObservableObject {
     private func notifySessionQuotaTransitions(previous: [AgentStatus], current: [AgentStatus]) async {
         guard deviceNotificationsEnabled else { return }
         for status in current {
-            guard let usage = status.usage else { continue }
+            guard let usage = status.usage, usage.isCached != true else { continue }
             let previousUsage = previous.first(where: { $0.provider == status.provider })?.usage
             func check(label: String, period: String, previousWindow: QuotaWindow?, currentWindow: QuotaWindow?) async {
                 guard let currentWindow else { return }
@@ -571,7 +571,7 @@ final class AppModel: ObservableObject {
 
     private func notifyLowQuotaTransitions(previous: [AgentStatus], current: [AgentStatus]) async {
         for status in current where providerEnabled(status.provider) {
-            guard let usage = status.usage else { continue }
+            guard let usage = status.usage, usage.isCached != true else { continue }
             let previousUsage = previous.first(where: { $0.provider == status.provider })?.usage
             var alerts: [(String, String, Double)] = []
             func collect(label: String, period: String, previous: QuotaWindow?, current: QuotaWindow?) {

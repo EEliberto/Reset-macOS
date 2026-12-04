@@ -188,7 +188,7 @@ final class ResetTests: XCTestCase {
             {
               "response": {
                 "groups": [{
-                  "displayName": "Claude and GPT models",
+                  "displayName": "Claude models",
                   "buckets": [
                     {"bucketId":"session-five-hour","remainingFraction":0.72,"resetTime":"2026-07-18T12:00:00Z"},
                     {"bucketId":"weekly-limit","remaining":{"remainingFraction":0.41},"resetTime":1784376000000}
@@ -205,7 +205,7 @@ final class ResetTests: XCTestCase {
             """.utf8
         )
         let usage = try AntigravityQuotaClient.parseQuotaSummary(data)
-        XCTAssertEqual(usage.groups.count, 2)
+        XCTAssertEqual(usage.groups.map(\.name), ["Claude models", "Gemini models"])
         XCTAssertEqual(usage.groups[0].fiveHour?.remaining ?? -1, 72, accuracy: 0.001)
         XCTAssertEqual(usage.groups[0].sevenDay?.remaining ?? -1, 41, accuracy: 0.001)
         XCTAssertNotNil(usage.groups[0].sevenDay?.resetsAt)
@@ -240,24 +240,43 @@ final class ResetTests: XCTestCase {
         XCTAssertEqual(usage.groups.first?.sevenDay?.remaining ?? -1, 25, accuracy: 0.001)
     }
 
-    func testAntigravityCacheDoesNotExpireWhenAppIsClosed() throws {
-        let old = ProviderUsage(
-            provider: .googleAntigravity,
-            fiveHour: nil,
-            sevenDay: nil,
-            monthly: nil,
-            capturedAt: Date().addingTimeInterval(-30 * 86_400),
-            groups: [
-                QuotaGroup(
-                    name: "Claude/GPT",
-                    fiveHour: QuotaWindow(utilization: 20, resetsAt: nil, windowSeconds: 18_000),
-                    sevenDay: nil
-                )
-            ]
-        )
-        let decoded = AntigravityQuotaClient.decodeCachedUsage(try JSONEncoder().encode(old))
-        XCTAssertEqual(decoded?.groups.first?.fiveHour?.remaining ?? -1, 80, accuracy: 0.001)
-        XCTAssertEqual(decoded?.capturedAt, old.capturedAt)
+    func testGeminiHubMetadataMatchesRunningService() {
+        let data = Data(#"{"pid":42,"httpPort":1234,"csrfToken":"test"}"#.utf8)
+        XCTAssertEqual(AntigravityQuotaClient.hubToken(in: data, pid: 42, port: 1234), "test")
+        XCTAssertNil(AntigravityQuotaClient.hubToken(in: data, pid: 43, port: 1234))
+        XCTAssertNil(AntigravityQuotaClient.hubToken(in: data, pid: 42, port: 1235))
+    }
+
+    func testAntigravityWeeklyOnlyAtZero() throws {
+        let data = Data(#"""
+            {"response":{"groups":[
+              {"displayName":"Gemini Models","buckets":[
+                {"window":"weekly","remainingFraction":0,"description":"Resets in five days"},
+                {"window":"5h","disabled":true,"remainingFraction":1}]},
+              {"displayName":"Claude models","buckets":[{"window":"weekly","disabled":true}]}
+            ]}}
+            """#.utf8)
+        let groups = try AntigravityQuotaClient.parseQuotaSummary(data).groups
+        XCTAssertEqual(groups.map(\.name), ["Gemini Models"])
+        XCTAssertNil(groups[0].fiveHour)
+        XCTAssertEqual(groups[0].sevenDay?.remaining, 0)
+    }
+
+    func testAntigravityCacheOnlyWithinOriginalWindow() throws {
+        let captured = Date(timeIntervalSince1970: 1_800_000_000)
+        let reset = captured.addingTimeInterval(3600)
+        var usage = ProviderUsage(provider: .googleAntigravity, capturedAt: captured, groups: [
+            QuotaGroup(name: "Gemini Models", sevenDay: QuotaWindow(utilization: 15, resetsAt: reset,
+                                                                    windowSeconds: 604_800))
+        ])
+        let data = try JSONEncoder().encode(usage)
+        let snapshot = AntigravityQuotaClient.decodeCachedUsage(data, now: captured)
+        XCTAssertEqual(snapshot?.isCached, true)
+        XCTAssertEqual(snapshot?.capturedAt, captured)
+        XCTAssertNil(AntigravityQuotaClient.decodeCachedUsage(data, now: reset))
+        usage.groups[0].sevenDay?.resetsAt = nil
+        XCTAssertNil(AntigravityQuotaClient.decodeCachedUsage(try JSONEncoder().encode(usage),
+                                                              now: captured.addingTimeInterval(30 * 86_400)))
     }
 
     func testUpdateVersionComparisonHandlesDateStyleTags() {

@@ -11,44 +11,39 @@ struct AntigravityQuotaClient {
     private let fileManager = FileManager.default
 
     func fetch() async throws -> ProviderUsage {
-        var lastError: Error?
-        do {
-            for connection in try await discoverConnections() {
-                do {
-                    let summary = try await request(
-                        connection: connection,
-                        path: "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-                        body: Data(#"{"forceRefresh":true}"#.utf8)
-                    )
-                    var usage = try Self.parseQuotaSummary(summary)
-                    if let status = try? await request(
-                        connection: connection,
-                        path: "exa.language_server_pb.LanguageServerService/GetUserStatus",
-                        body: try JSONSerialization.data(withJSONObject: [
-                            "metadata": [
-                                "ideName": "antigravity",
-                                "extensionName": "antigravity",
-                                "ideVersion": "unknown",
-                                "locale": "en",
-                            ],
-                        ])
-                    ) {
-                        usage.aiCredits = Self.parseCredits(status)
-                    }
-                    try? cache(usage)
-                    return usage
-                } catch {
-                    lastError = error
-                }
-            }
-        } catch {
-            lastError = error
+        let connections = try await discoverConnections()
+        guard !connections.isEmpty else {
+            if let cached = cachedUsage() { return cached }
+            throw UsageReadError.unavailable("请在 Gemini 中打开 Antigravity 工作区")
         }
-        // Antigravity's localhost service exists only while the app is running.
-        // Keep the last verified snapshot visible indefinitely while it is closed;
-        // the next successful read replaces it immediately.
-        if let cached = cachedUsage() {
-            return cached
+        var lastError: Error?
+        for connection in connections {
+            do {
+                let summary = try await request(
+                    connection: connection,
+                    path: "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
+                    body: Data(#"{"forceRefresh":true}"#.utf8)
+                )
+                var usage = try Self.parseQuotaSummary(summary)
+                if let status = try? await request(
+                    connection: connection,
+                    path: "exa.language_server_pb.LanguageServerService/GetUserStatus",
+                    body: try JSONSerialization.data(withJSONObject: [
+                        "metadata": [
+                            "ideName": "antigravity",
+                            "extensionName": "antigravity",
+                            "ideVersion": "unknown",
+                            "locale": "en",
+                        ],
+                    ])
+                ) {
+                    usage.aiCredits = Self.parseCredits(status)
+                }
+                try? cache(usage)
+                return usage
+            } catch {
+                lastError = error
+            }
         }
         throw lastError ?? UsageReadError.unavailable("Gemini 本机额度服务不可用")
     }
@@ -64,6 +59,14 @@ struct AntigravityQuotaClient {
             guard let pid = fields.first.flatMap({ Int32($0) }) else { continue }
             if let port = Self.geminiHubPort(in: line), listeningPorts(pid: pid).contains(port) {
                 do {
+                    // New hubs publish their connection details in the per-user daemon directory.
+                    let metadata = fileManager.homeDirectoryForCurrentUser
+                        .appendingPathComponent(".gemini/antigravity/daemon/hub_\(port).json")
+                    if let data = try? Data(contentsOf: metadata),
+                       let token = Self.hubToken(in: data, pid: pid, port: port) {
+                        results.append(Connection(pid: pid, port: port, csrfToken: token, scheme: "http"))
+                        continue
+                    }
                     var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!)
                     request.timeoutInterval = 4
                     let (data, response) = try await LocalAntigravitySession.shared.data(for: request)
@@ -86,9 +89,7 @@ struct AntigravityQuotaClient {
             if $0.pid != $1.pid { return $0.pid < $1.pid }
             return $0.port < $1.port
         }
-        guard !results.isEmpty else {
-            throw hubError ?? UsageReadError.unavailable("请在 Gemini 中打开智能体工作区，并保持 App 在后台运行")
-        }
+        if results.isEmpty, let hubError { throw hubError }
         return results
     }
 
@@ -105,6 +106,17 @@ struct AntigravityQuotaClient {
         let lower = command.lowercased()
         return ["/antigravity.app/", "/antigravity ide.app/", "/gemini.app/"].contains(where: lower.contains)
             && (lower.contains("language_server") || lower.contains("language-server"))
+    }
+
+    static func hubToken(in data: Data, pid: Int32, port: Int) -> String? {
+        struct Hub: Decodable {
+            let pid: Int32
+            let httpPort: Int
+            let csrfToken: String
+        }
+        guard let hub = try? JSONDecoder().decode(Hub.self, from: data),
+              hub.pid == pid, hub.httpPort == port, !hub.csrfToken.isEmpty else { return nil }
+        return hub.csrfToken
     }
 
     static func hubCSRFToken(in data: Data) -> String? {
@@ -238,8 +250,16 @@ struct AntigravityQuotaClient {
         return Self.decodeCachedUsage(data)
     }
 
-    static func decodeCachedUsage(_ data: Data) -> ProviderUsage? {
-        try? JSONDecoder().decode(ProviderUsage.self, from: data)
+    static func decodeCachedUsage(_ data: Data, now: Date = Date()) -> ProviderUsage? {
+        guard var usage = try? JSONDecoder().decode(ProviderUsage.self, from: data),
+              usage.provider == .googleAntigravity, usage.capturedAt <= now else { return nil }
+        let windows = usage.groups.flatMap { [$0.fiveHour, $0.sevenDay].compactMap { $0 } }
+        guard !windows.isEmpty, windows.allSatisfy({ window in
+            let end = usage.capturedAt.addingTimeInterval(TimeInterval(window.windowSeconds))
+            return now < min(end, window.resetsAt ?? end)
+        }) else { return nil }
+        usage.isCached = true
+        return usage
     }
 
     private static func flexibleDate(_ value: FlexibleScalar?) -> Date? {
@@ -306,7 +326,7 @@ private struct QuotaBucketDTO: Decodable {
 
     var fraction: Double? { remainingFraction ?? remaining?.remainingFraction ?? remaining?.value }
     var searchKey: String {
-        [window, bucketId, displayName, description].compactMap { $0 }.joined(separator: " ").lowercased()
+        [window, bucketId, displayName].compactMap { $0 }.joined(separator: " ").lowercased()
     }
 }
 
