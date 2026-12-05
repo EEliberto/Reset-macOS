@@ -262,6 +262,48 @@ final class ResetTests: XCTestCase {
         XCTAssertEqual(groups[0].sevenDay?.remaining, 0)
     }
 
+    func testHeadlessUsageParsesTheQuotaCommand() throws {
+        let data = Data(#"""
+            {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+                {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0,
+                 "reset_time":"2026-12-09T12:28:45Z"},{"window":"5h","remaining_fraction":1}]},
+                {"name":"Claude models","buckets":[{"window":"5h","remaining_fraction":0.65}]}
+            ]}}}
+            """#.utf8)
+        let usage = try AntigravityQuotaClient.parseCLIQuota(data, exitCode: 0, diagnostic: "")
+        XCTAssertEqual(usage.groups.map(\.name), ["Gemini Models", "Claude models"])
+        XCTAssertEqual(usage.groups[0].sevenDay?.remaining, 0)
+        XCTAssertNotNil(usage.groups[0].sevenDay?.resetsAt)
+        XCTAssertEqual(usage.groups[0].fiveHour?.remaining, 100)
+        XCTAssertEqual(usage.groups[1].fiveHour?.remaining, 65)
+        XCTAssertNotEqual(usage.isCached, true)
+    }
+
+    func testHeadlessQuotaDistinguishesAuthenticationAndConnectionFailures() {
+        let expired = Data(#"{"status":"ERROR","error":"oauth2: invalid_grant"}"#.utf8)
+        XCTAssertThrowsError(try AntigravityQuotaClient.parseCLIQuota(expired, exitCode: 0, diagnostic: "")) {
+            guard case UsageReadError.unauthorized = $0 else { return XCTFail("Expected expired authorization") }
+        }
+        XCTAssertThrowsError(try AntigravityQuotaClient.parseCLIQuota(Data(), exitCode: 1, diagnostic: "authentication required")) {
+            guard case UsageReadError.notLoggedIn = $0 else { return XCTFail("Expected sign-in") }
+        }
+        XCTAssertThrowsError(try AntigravityQuotaClient.parseCLIQuota(Data(), exitCode: 1, diagnostic: "token refresh: network timeout")) {
+            guard case UsageReadError.unavailable = $0 else { return XCTFail("Expected temporary failure") }
+        }
+    }
+
+    func testExpiredShortWindowDoesNotHideCachedWeeklyQuota() throws {
+        let now = Date()
+        let usage = ProviderUsage(provider: .googleAntigravity, capturedAt: now.addingTimeInterval(-60), groups: [
+            QuotaGroup(name: "Gemini Models", fiveHour: QuotaWindow(utilization: 90, resetsAt: now, windowSeconds: 18_000),
+                       sevenDay: QuotaWindow(utilization: 20, resetsAt: now.addingTimeInterval(1800), windowSeconds: 604_800))
+        ])
+        let cached = AntigravityQuotaClient.decodeCachedUsage(try JSONEncoder().encode(usage), now: now)
+        XCTAssertEqual(cached?.isCached, true)
+        XCTAssertNil(cached?.groups.first?.fiveHour)
+        XCTAssertEqual(cached?.groups.first?.sevenDay?.remaining, 80)
+    }
+
     func testAntigravityCacheOnlyWithinOriginalWindow() throws {
         let captured = Date(timeIntervalSince1970: 1_800_000_000)
         let reset = captured.addingTimeInterval(3600)

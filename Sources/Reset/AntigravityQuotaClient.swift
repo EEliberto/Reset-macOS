@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 struct AntigravityQuotaClient {
@@ -11,11 +12,32 @@ struct AntigravityQuotaClient {
     private let fileManager = FileManager.default
 
     func fetch() async throws -> ProviderUsage {
-        let connections = try await discoverConnections()
-        guard !connections.isEmpty else {
-            if let cached = cachedUsage() { return cached }
-            throw UsageReadError.unavailable("请在 Gemini 中打开 Antigravity 工作区")
+        do {
+            let usage = try await fetchLiveQuota()
+            try? cache(usage)
+            return usage
+        } catch {
+            switch error {
+            case UsageReadError.unauthorized, UsageReadError.notLoggedIn:
+                try? fileManager.removeItem(at: cacheURL)
+            default:
+                if let cached = cachedUsage() { return cached }
+            }
+            throw error
         }
+    }
+
+    private func fetchLiveQuota() async throws -> ProviderUsage {
+        do {
+            return try await fetchDesktopQuota()
+        } catch {
+            guard let cli = await quotaCLI() else { throw error }
+            return try await Self.fetchCLIQuota(at: cli)
+        }
+    }
+
+    private func fetchDesktopQuota() async throws -> ProviderUsage {
+        let connections = try await discoverConnections()
         var lastError: Error?
         for connection in connections {
             do {
@@ -39,13 +61,81 @@ struct AntigravityQuotaClient {
                 ) {
                     usage.aiCredits = Self.parseCredits(status)
                 }
-                try? cache(usage)
                 return usage
             } catch {
                 lastError = error
             }
         }
         throw lastError ?? UsageReadError.unavailable("Gemini 本机额度服务不可用")
+    }
+
+    private func quotaCLI() async -> String? {
+        let installedApp = await MainActor.run {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.GeminiMacOS")
+        }
+        let candidates = [
+            "/Applications/Gemini.app/Contents/Helpers/agy",
+            installedApp?.appendingPathComponent("Contents/Helpers/agy").path,
+            fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy").path,
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ]
+        return candidates.compactMap { $0 }.first(where: fileManager.isExecutableFile(atPath:))
+    }
+
+    private static func fetchCLIQuota(at path: String) async throws -> ProviderUsage {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(with: Result { try runQuotaCommand(at: path) })
+            }
+        }
+    }
+
+    private static func runQuotaCommand(at path: String) throws -> ProviderUsage {
+        // Keep stderr separate so diagnostic output cannot invalidate successful JSON.
+        guard let diagnostics = tmpfile() else { throw UsageReadError.unavailable("无法启动 Gemini 额度查询") }
+        defer { fclose(diagnostics) }
+        let errors = FileHandle(fileDescriptor: fileno(diagnostics), closeOnDealloc: false)
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/timeout")
+        process.arguments = ["-k", "1", "16", path, "--output-format", "json", "--print-timeout", "12s", "--print", "/usage"]
+        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        try errors.seek(toOffset: 0)
+        let diagnostic = String(decoding: try errors.read(upToCount: 65_536) ?? Data(), as: UTF8.self)
+        return try parseCLIQuota(data, exitCode: process.terminationStatus, diagnostic: diagnostic)
+    }
+
+    static func parseCLIQuota(_ data: Data, exitCode: Int32, diagnostic: String) throws -> ProviderUsage {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let envelope = try? decoder.decode(CLIQuotaEnvelope.self, from: data)
+        guard exitCode == 0, envelope?.status == "SUCCESS" else {
+            let message = [envelope?.error, envelope?.response, diagnostic, envelope == nil ? String(decoding: data, as: UTF8.self) : nil]
+                .compactMap { $0 }.joined(separator: " ").lowercased()
+            if ["invalid_grant", "invalid_token", "token_expired", "token expired", "token is expired", "token has expired",
+                "token has been expired", "token has been revoked", "refresh token is invalid"].contains(where: message.contains) {
+                throw UsageReadError.unauthorized("Gemini 授权已失效，请在 agy 中重新登录")
+            }
+            if ["not logged in", "not signed in", "no credentials", "no cached credentials",
+                "no stored credentials", "authentication required", "login required", "please log in", "please run agy login"].contains(where: message.contains) {
+                throw UsageReadError.notLoggedIn("请先在终端运行 agy 并登录 Gemini")
+            }
+            if ["unauthenticated", "401 unauthorized", "http 401", "invalid authentication credentials"].contains(where: message.contains) {
+                throw UsageReadError.unauthorized("Gemini 授权已失效，请在 agy 中重新登录")
+            }
+            throw UsageReadError.unavailable("暂时无法读取 Gemini 额度")
+        }
+        guard let command = envelope?.command, command.name == "usage", let groups = command.data?.groups else {
+            throw UsageReadError.invalidResponse("Gemini CLI 没有返回额度")
+        }
+        return try usage(from: groups)
     }
 
     func discoverConnections() async throws -> [Connection] {
@@ -153,6 +243,10 @@ struct AntigravityQuotaClient {
     static func parseQuotaSummary(_ data: Data) throws -> ProviderUsage {
         let envelope = try JSONDecoder().decode(QuotaEnvelope.self, from: data)
         let rawGroups = envelope.response?.groups ?? envelope.summary?.groups ?? envelope.groups ?? []
+        return try usage(from: rawGroups)
+    }
+
+    private static func usage(from rawGroups: [QuotaGroupDTO]) throws -> ProviderUsage {
         let groups = rawGroups.compactMap { raw -> QuotaGroup? in
             let enabled = raw.buckets.filter { $0.disabled != true }
             let five = enabled.first(where: { bucket in
@@ -161,8 +255,8 @@ struct AntigravityQuotaClient {
             }).flatMap { quotaWindow($0, seconds: 5 * 3600) }
             let weekly = enabled.first(where: { $0.searchKey.contains("week") })
                 .flatMap { quotaWindow($0, seconds: 7 * 86_400) }
-            guard five != nil || weekly != nil else { return nil }
-            return QuotaGroup(name: raw.displayName, fiveHour: five, sevenDay: weekly)
+            guard let name = raw.displayName ?? raw.name, five != nil || weekly != nil else { return nil }
+            return QuotaGroup(name: name, fiveHour: five, sevenDay: weekly)
         }
         guard !groups.isEmpty else {
             throw UsageReadError.invalidResponse("Gemini 没有返回可识别的额度窗口")
@@ -253,11 +347,18 @@ struct AntigravityQuotaClient {
     static func decodeCachedUsage(_ data: Data, now: Date = Date()) -> ProviderUsage? {
         guard var usage = try? JSONDecoder().decode(ProviderUsage.self, from: data),
               usage.provider == .googleAntigravity, usage.capturedAt <= now else { return nil }
-        let windows = usage.groups.flatMap { [$0.fiveHour, $0.sevenDay].compactMap { $0 } }
-        guard !windows.isEmpty, windows.allSatisfy({ window in
+        func valid(_ window: QuotaWindow?) -> QuotaWindow? {
+            guard let window else { return nil }
             let end = usage.capturedAt.addingTimeInterval(TimeInterval(window.windowSeconds))
-            return now < min(end, window.resetsAt ?? end)
-        }) else { return nil }
+            return now < min(end, window.resetsAt ?? end) ? window : nil
+        }
+        usage.groups = usage.groups.compactMap { group in
+            let five = valid(group.fiveHour)
+            let weekly = valid(group.sevenDay)
+            guard five != nil || weekly != nil else { return nil }
+            return QuotaGroup(name: group.name, fiveHour: five, sevenDay: weekly)
+        }
+        guard !usage.groups.isEmpty else { return nil }
         usage.isCached = true
         return usage
     }
@@ -299,6 +400,18 @@ struct AntigravityQuotaClient {
     }
 }
 
+private struct CLIQuotaEnvelope: Decodable {
+    let status: String
+    let response: String?
+    let error: String?
+    let command: Command?
+
+    struct Command: Decodable {
+        let name: String
+        let data: QuotaContainer?
+    }
+}
+
 private struct QuotaEnvelope: Decodable {
     let response: QuotaContainer?
     let summary: QuotaContainer?
@@ -310,7 +423,8 @@ private struct QuotaContainer: Decodable {
 }
 
 private struct QuotaGroupDTO: Decodable {
-    let displayName: String
+    let displayName: String?
+    let name: String?
     let buckets: [QuotaBucketDTO]
 }
 
