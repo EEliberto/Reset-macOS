@@ -325,3 +325,61 @@ enum LowQuotaNotificationLogic {
         return previousRemaining > QuotaWindow.criticalRemainingThreshold
     }
 }
+
+struct ResetReminder: Equatable {
+    let provider: ProviderKind
+    let quotaName: String
+    let periodName: String
+    let resetAt: Date
+
+    var id: String {
+        // Keep the previous identifier format so installed reminders can be reconciled on upgrade.
+        "reset.\(provider.title).\(quotaName).\(periodName).\(Int(resetAt.timeIntervalSince1970))"
+    }
+}
+
+struct ResetReminderPlan {
+    let obsolete: [String]
+    let toSchedule: [ResetReminder]
+    let recoveredPrefixes: [String]
+
+    init(statuses: [AgentStatus], enabled: Set<ProviderKind>, pending: Set<String>, now: Date = Date()) {
+        var managed = Set(ProviderKind.allCases).subtracting(enabled)
+        var desired = [ResetReminder]()
+        var recovered = [String]()
+        for status in statuses where enabled.contains(status.provider) {
+            // A cached reading or temporary outage cannot supersede a live deadline.
+            if status.state == .cached || status.state == .unavailable || status.usage?.isCached == true { continue }
+            managed.insert(status.provider)
+            guard status.state == .connected, let usage = status.usage else { continue }
+
+            func collect(_ window: QuotaWindow?, quota: String, period: String, eligible: Bool = true) {
+                guard let window else { return }
+                if !window.isCriticallyLow {
+                    recovered.append("reset.\(status.provider.title).\(quota).\(period).")
+                }
+                guard eligible, SessionQuotaNotificationLogic.shouldScheduleRestoreReminder(window: window, now: now),
+                      let date = window.resetsAt else { return }
+                desired.append(ResetReminder(provider: status.provider, quotaName: quota, periodName: period, resetAt: date))
+            }
+
+            if usage.groups.isEmpty {
+                let name = status.provider.title
+                let longer = usage.sevenDay ?? usage.monthly
+                collect(usage.fiveHour, quota: name, period: "5 小时额度", eligible: longer?.isDepleted != true)
+                collect(usage.sevenDay, quota: name, period: "一周额度")
+                collect(usage.monthly, quota: name, period: "账单周期")
+            } else {
+                for group in usage.groups {
+                    collect(group.fiveHour, quota: group.name, period: "5 小时额度", eligible: group.sevenDay?.isDepleted != true)
+                    collect(group.sevenDay, quota: group.name, period: "一周额度")
+                }
+            }
+        }
+        let prefixes = managed.map { "reset.\($0.title)." }
+        let desiredIDs = Set(desired.map(\.id))
+        obsolete = pending.subtracting(desiredIDs).filter { id in prefixes.contains(where: id.hasPrefix) }
+        toSchedule = desired.filter { !pending.contains($0.id) }
+        recoveredPrefixes = recovered
+    }
+}

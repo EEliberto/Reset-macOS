@@ -114,6 +114,59 @@ final class ResetTests: XCTestCase {
         XCTAssertEqual(AgentState.needsSubscription.title, "需订阅")
     }
 
+    func testReminderQueueTracksEarlierAndLaterOfficialDeadlines() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let old = now.addingTimeInterval(3600)
+        func window(_ date: Date, _ duration: Int) -> QuotaWindow {
+            QuotaWindow(utilization: 90, resetsAt: date, windowSeconds: duration)
+        }
+        var usage = ProviderUsage(provider: .chatGPT, fiveHour: window(old, 18_000),
+                                  sevenDay: window(old, 604_800), capturedAt: now)
+        func plan(_ pending: Set<String>) -> ResetReminderPlan {
+            let status = AgentStatus(provider: .chatGPT, state: .connected, usage: usage)
+            return ResetReminderPlan(statuses: [status], enabled: [.chatGPT], pending: pending, now: now)
+        }
+        let original = Set(plan([]).toSchedule.map(\.id))
+        XCTAssertEqual(original.count, 2)
+        usage.fiveHour?.resetsAt = old.addingTimeInterval(-60)
+        usage.sevenDay?.resetsAt = old.addingTimeInterval(120)
+        let revised = plan(original.union(["reset.low.chatgpt.unrelated"]))
+        XCTAssertEqual(Set(revised.obsolete), original)
+        XCTAssertEqual(Set(revised.toSchedule.map(\.resetAt)), [old.addingTimeInterval(-60), old.addingTimeInterval(120)])
+        let current = Set(revised.toSchedule.map(\.id))
+        XCTAssertTrue(plan(current).toSchedule.isEmpty)
+        XCTAssertTrue(plan(current).obsolete.isEmpty)
+        XCTAssertEqual(plan([]).toSchedule.count, 2) // Center lost the pending requests.
+        usage.fiveHour?.utilization = 0
+        usage.sevenDay = nil
+        XCTAssertEqual(Set(plan(current).obsolete), current)
+        XCTAssertTrue(plan(current).toSchedule.isEmpty)
+    }
+
+    func testGroupedRemindersRespectWeeklyExhaustionAndMissingGroups() {
+        let now = Date()
+        let window = QuotaWindow(utilization: 90, resetsAt: now.addingTimeInterval(3600), windowSeconds: 18_000)
+        var weekly = window
+        weekly.windowSeconds = 604_800
+        let group = QuotaGroup(name: "Gemini Models", fiveHour: window, sevenDay: weekly)
+        var usage = ProviderUsage(provider: .googleAntigravity, capturedAt: now, groups: [group])
+        func plan(_ pending: Set<String>, _ state: AgentState = .connected, enabled: Set<ProviderKind> = [.googleAntigravity]) -> ResetReminderPlan {
+            let status = AgentStatus(provider: .googleAntigravity, state: state, usage: usage)
+            return ResetReminderPlan(statuses: [status], enabled: enabled, pending: pending, now: now)
+        }
+        let reminders = plan([]).toSchedule
+        let ids = Set(reminders.map(\.id))
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertTrue(plan(ids, .unavailable).obsolete.isEmpty)
+        XCTAssertTrue(plan(ids, .cached).obsolete.isEmpty)
+        XCTAssertEqual(Set(plan(ids, enabled: []).obsolete), ids)
+        usage.groups[0].sevenDay?.utilization = 100
+        XCTAssertEqual(plan(ids).obsolete, reminders.filter { $0.periodName == "5 小时额度" }.map(\.id))
+        usage.groups[0].name = "Claude models"
+        XCTAssertEqual(Set(plan(ids).obsolete), ids)
+        XCTAssertEqual(plan(ids).toSchedule.map(\.quotaName), ["Claude models"])
+    }
+
     func testQuotaRemaining() {
         let window = QuotaWindow(utilization: 37, resetsAt: nil, windowSeconds: 300)
         XCTAssertEqual(window.remaining, 63)

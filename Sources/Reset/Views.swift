@@ -10,9 +10,24 @@ struct MenuBarView: View {
     @State private var measuredHeaderHeight: CGFloat = 0
 
     var body: some View {
-        dashboard
-            .frame(width: 330, alignment: .topLeading)
-            .frame(height: dashboardHeight, alignment: .top)
+        Group {
+            if model.statuses.isEmpty {
+                VStack(spacing: 0) {
+                    paddedDashboardHeader
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text(model.isRefreshing ? "正在读取 Agent 与额度…" : "正在准备 Agent 状态…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 96, idealHeight: 96, maxHeight: .infinity)
+                }
+            } else {
+                dashboard
+                    .frame(height: dashboardHeight, alignment: .top)
+            }
+        }
+        .frame(width: 330)
     }
 
     private var dashboardHeight: CGFloat {
@@ -30,32 +45,17 @@ struct MenuBarView: View {
     @ViewBuilder
     private var dashboard: some View {
         ScrollView(.vertical) {
-            Group {
-                if model.statuses.isEmpty {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text(model.isRefreshing ? "正在读取 Agent 与额度…" : "正在准备 Agent 状态…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            GlassEffectContainer(spacing: 10) {
+                VStack(spacing: 10) {
+                    ForEach(model.visibleStatuses) { status in
+                        QuotaCard(status: status) { model.openAgent(status.provider) }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 54)
-                } else {
-                    GlassEffectContainer(spacing: 10) {
-                        VStack(spacing: 10) {
-                            ForEach(model.visibleStatuses) { status in
-                                QuotaCard(status: status) { model.openAgent(status.provider) }
-                            }
-                        }
-                    }
-                    .padding(.top, 8)
-                    .background {
-                        GeometryReader { proxy in
-                            Color.clear.preference(
-                                key: DashboardCardsHeightKey.self,
-                                value: proxy.size.height
-                            )
-                        }
-                    }
+                }
+            }
+            .padding(.top, 8)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: DashboardCardsHeightKey.self, value: proxy.size.height)
                 }
             }
             .background(ScrollElasticityConfigurator())
@@ -64,11 +64,7 @@ struct MenuBarView: View {
         .contentMargins(.horizontal, 16, for: .scrollContent)
         .contentMargins(.bottom, 16, for: .scrollContent)
         .safeAreaBar(edge: .top, spacing: 0) {
-            dashboardHeader
-                .padding(.horizontal, 16)
-                .padding(.top, 18)
-                .padding(.bottom, 16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            paddedDashboardHeader
                 .background {
                     GeometryReader { proxy in
                         Color.clear.preference(
@@ -81,6 +77,14 @@ struct MenuBarView: View {
         .frame(width: 330, alignment: .topLeading)
         .onPreferenceChange(DashboardCardsHeightKey.self) { measuredCardsHeight = $0 }
         .onPreferenceChange(DashboardHeaderHeightKey.self) { measuredHeaderHeight = $0 }
+    }
+
+    private var paddedDashboardHeader: some View {
+        dashboardHeader
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            .padding(.bottom, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var dashboardHeader: some View {

@@ -60,6 +60,12 @@ private struct DeviceNotificationClient: Sendable {
             .map(\.identifier)
             .filter { identifier in identifierPrefixes.contains { identifier.hasPrefix($0) } }
         center.removePendingNotificationRequests(withIdentifiers: identifiers)
+        await clearDelivered(identifierPrefixes: identifierPrefixes)
+    }
+
+    func clearDelivered(identifierPrefixes: [String]) async {
+        guard !identifierPrefixes.isEmpty else { return }
+        let center = UNUserNotificationCenter.current()
         let deliveredIdentifiers = await center.deliveredNotifications()
             .map(\.request.identifier)
             .filter { identifier in identifierPrefixes.contains { identifier.hasPrefix($0) } }
@@ -87,13 +93,10 @@ final class AppModel: ObservableObject {
     private var autoRefreshTask: Task<Void, Never>?
     private var refreshPending = false
     private let observerStore = AppModelObserverStore()
-    private var pendingResetEvents: [ResetEvent]
 
     private static let deviceNotificationsKey = "deviceNotificationsEnabled"
     private static let providerEnabledKeyPrefix = "providerEnabled."
     private static let lowQuotaStateKeyPrefix = "lowQuotaState."
-    private static let pendingResetEventsKey = "pendingResetEvents"
-    private static let scheduledDeviceResetNotificationsKey = "scheduledDeviceResetNotifications"
     private static let lastActiveProviderKey = "lastActiveProvider"
     private static let menuUsageCacheKey = "menuUsageCache"
     private static let menuAPICacheKey = "menuAPICache"
@@ -103,7 +106,6 @@ final class AppModel: ObservableObject {
     init() {
         let defaults = UserDefaults.standard
         providerOrder = Self.loadProviderOrder()
-        pendingResetEvents = Self.loadPendingResetEvents()
         enabledProviders = Dictionary(uniqueKeysWithValues: ProviderKind.allCases.map { provider in
             let key = Self.providerEnabledKeyPrefix + provider.rawValue
             return (provider, defaults.object(forKey: key) as? Bool ?? true)
@@ -149,8 +151,9 @@ final class AppModel: ObservableObject {
         // Retire only Reset!'s own hook, leaving unrelated Grok configuration alone.
         try? RetiredIntegrationCleanup.removeGrokHook()
         defaults.removeObject(forKey: "buildIntegration.grokBuild.enabled")
-        pendingResetEvents.removeAll { ["Kimi", "Antigravity"].contains($0.providerName) }
-        savePendingResetEvents()
+        // The notification center is authoritative, including requests from older builds.
+        defaults.removeObject(forKey: "pendingResetEvents")
+        defaults.removeObject(forKey: "scheduledDeviceResetNotifications")
         Task {
             await deviceNotifications.cancelResetNotifications(identifierPrefixes: ["reset.Kimi.", "reset.Antigravity."])
         }
@@ -198,13 +201,6 @@ final class AppModel: ObservableObject {
         if !enabled {
             statuses.removeAll { $0.provider == provider }
             if activeProvider == provider { activeProvider = visibleStatuses.first?.provider }
-            let removedEvents = pendingResetEvents.filter { $0.providerName == provider.title }
-            pendingResetEvents.removeAll { $0.providerName == provider.title }
-            savePendingResetEvents()
-            var scheduled = Self.loadScheduledDeviceResetNotifications()
-            scheduled = scheduled.filter { !$0.key.hasPrefix("\(provider.title)|") }
-            Self.saveScheduledDeviceResetNotifications(scheduled)
-            deviceNotifications.cancel(identifiers: removedEvents.map(\.id))
             Task {
                 await deviceNotifications.cancelResetNotifications(
                     identifierPrefixes: ["reset.\(provider.title)."]
@@ -342,25 +338,19 @@ final class AppModel: ObservableObject {
         message = "正在更新额度…"
         let previousStatuses = statuses
         let providers = ProviderKind.allCases.filter { providerEnabled($0) }
-        statuses = await detector.detect(providers: providers)
+        statuses = await detector.detect(providers: providers).filter { providerEnabled($0.provider) }
         statuses = statuses.map { status in
             var enriched = status
             let previous = previousStatuses.first { $0.provider == status.provider }
             enriched.diagnostics = Self.diagnostics(for: status, previous: previous)
             return enriched
         }
+        await reconcileResetNotifications()
         await notifyLowQuotaTransitions(previous: previousStatuses, current: statuses)
         await notifySessionQuotaTransitions(previous: previousStatuses, current: statuses)
         updateCursorMeterSelection(previous: previousStatuses, current: statuses)
         updateAntigravityCreditsSelection(previous: previousStatuses, current: statuses)
         updateMenuUsageCache()
-        let detectedResetEvents = resetEvents(from: statuses)
-        await cancelInactiveDeviceResetNotifications(for: statuses)
-        let blockedResetEvents = detectedResetEvents.filter { !isResetUsable($0, in: statuses) }
-        deviceNotifications.cancel(identifiers: blockedResetEvents.map(\.id))
-        pendingResetEvents = detectedResetEvents.filter { $0.resetAt > Date() && isResetUsable($0, in: statuses) }
-        await scheduleDeviceNotifications(for: pendingResetEvents)
-        savePendingResetEvents()
         updateAutomaticProviderOrder()
         lastUpdated = Date()
         isRefreshing = false
@@ -516,24 +506,15 @@ final class AppModel: ObservableObject {
             let granted = await deviceNotifications.requestAuthorization()
             deviceNotificationsEnabled = granted
             message = granted ? "设备通知已启用" : "设备通知权限未开启"
-            if granted { await scheduleDeviceNotifications(for: pendingResetEvents) }
         } else {
             deviceNotificationsEnabled = false
         }
         UserDefaults.standard.set(deviceNotificationsEnabled, forKey: Self.deviceNotificationsKey)
-    }
-
-    private func isResetUsable(_ event: ResetEvent, in statuses: [AgentStatus]) -> Bool {
-        guard let provider = ProviderKind.allCases.first(where: { $0.title == event.providerName }),
-              providerEnabled(provider) else { return false }
-        guard event.periodName == "5 小时额度" else { return true }
-        // A provider outage at the reset boundary must not silently discard a
-        // reminder that was already scheduled from a valid low-quota sample.
-        guard let usage = statuses.first(where: { $0.provider.title == event.providerName })?.usage else { return true }
-        if let group = usage.groups.first(where: { $0.name == event.quotaName }) {
-            return (group.sevenDay?.remaining ?? 100) > 0
+        if deviceNotificationsEnabled {
+            await refresh()
+        } else {
+            await reconcileResetNotifications()
         }
-        return usage.weeklyRemaining > 0
     }
 
     private func notifySessionQuotaTransitions(previous: [AgentStatus], current: [AgentStatus]) async {
@@ -617,163 +598,24 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func scheduleDeviceNotifications(for events: [ResetEvent]) async {
-        guard deviceNotificationsEnabled else { return }
-        let now = Date()
-        var scheduled = Self.loadScheduledDeviceResetNotifications()
-        // Some providers report a relative reset interval, so the calculated
-        // absolute date can drift by a few seconds between refreshes. Keep one
-        // entry per provider/quota/period and treat nearby dates as one event.
-        scheduled = scheduled.filter { $0.value > now.addingTimeInterval(-30 * 86_400) }
-        let activeScopes = Set(events.map(\.notificationScopeID))
-        for scope in scheduled.keys where !activeScopes.contains(scope) {
-            if let existing = scheduled[scope] {
-                let parts = scope.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-                if parts.count == 3 {
-                    let oldEvent = ResetEvent(
-                        providerName: parts[0],
-                        quotaName: parts[1],
-                        periodName: parts[2],
-                        resetAt: existing
-                    )
-                    deviceNotifications.cancel(identifiers: [oldEvent.id])
-                }
-            }
-            scheduled.removeValue(forKey: scope)
-        }
-        for event in events {
-            let scope = event.notificationScopeID
-            if let existing = scheduled[scope] {
-                guard abs(existing.timeIntervalSince(event.resetAt)) >= 30 * 60 else { continue }
-                let oldEvent = ResetEvent(
-                    providerName: event.providerName,
-                    quotaName: event.quotaName,
-                    periodName: event.periodName,
-                    resetAt: existing
-                )
-                deviceNotifications.cancel(identifiers: [oldEvent.id])
-            }
-            let added = await deviceNotifications.scheduleReset(
+    private func reconcileResetNotifications() async {
+        let pending = await UNUserNotificationCenter.current().pendingNotificationRequests()
+        let enabled = deviceNotificationsEnabled ? Set(ProviderKind.allCases.filter(providerEnabled)) : []
+        let plan = ResetReminderPlan(statuses: statuses, enabled: enabled, pending: Set(pending.map(\.identifier)))
+        deviceNotifications.cancel(identifiers: plan.obsolete)
+        for event in plan.toSchedule {
+            guard deviceNotificationsEnabled, providerEnabled(event.provider) else { continue }
+            await deviceNotifications.scheduleReset(
                 identifier: event.id,
-                title: "\(event.providerName) 额度已重置",
-                body: "\(event.quotaName)的\(event.periodName)已恢复。",
-                at: event.resetAt,
-                silent: false
+                title: "\(event.provider.title) 额度重置提醒",
+                body: "\(event.quotaName)的\(event.periodName)预计此时重置。",
+                at: event.resetAt
             )
-            if added { scheduled[scope] = event.resetAt }
-        }
-        Self.saveScheduledDeviceResetNotifications(scheduled)
-    }
-
-    private func cancelInactiveDeviceResetNotifications(for statuses: [AgentStatus]) async {
-        var inactiveEvents: [ResetEvent] = []
-        func append(provider: ProviderKind, quota: String, period: String, window: QuotaWindow?) {
-            // Cancel reminders once remaining rises above the critical threshold.
-            guard let window, !window.isCriticallyLow else { return }
-            inactiveEvents.append(ResetEvent(
-                providerName: provider.title,
-                quotaName: quota,
-                periodName: period,
-                resetAt: window.resetsAt ?? .distantPast
-            ))
-        }
-        for status in statuses {
-            guard let usage = status.usage else { continue }
-            if usage.groups.isEmpty {
-                append(provider: status.provider, quota: status.provider.title, period: "5 小时额度", window: usage.fiveHour)
-                append(provider: status.provider, quota: status.provider.title, period: "一周额度", window: usage.sevenDay)
-                append(provider: status.provider, quota: status.provider.title, period: "账单周期", window: usage.monthly)
-            } else {
-                for group in usage.groups {
-                    append(provider: status.provider, quota: group.name, period: "5 小时额度", window: group.fiveHour)
-                    append(provider: status.provider, quota: group.name, period: "一周额度", window: group.sevenDay)
-                }
+            // Settings can change while Notification Center accepts the request.
+            if !deviceNotificationsEnabled || !providerEnabled(event.provider) {
+                deviceNotifications.cancel(identifiers: [event.id])
             }
         }
-        guard !inactiveEvents.isEmpty else { return }
-        await deviceNotifications.cancelResetNotifications(
-            identifierPrefixes: inactiveEvents.map(\.notificationIdentifierPrefix)
-        )
-        var scheduled = Self.loadScheduledDeviceResetNotifications()
-        for event in inactiveEvents { scheduled.removeValue(forKey: event.notificationScopeID) }
-        Self.saveScheduledDeviceResetNotifications(scheduled)
-    }
-
-    private func resetEvents(from statuses: [AgentStatus]) -> [ResetEvent] {
-        var events: [ResetEvent] = []
-        func append(provider: ProviderKind, quota: String, period: String, window: QuotaWindow?) {
-            // Remind for 5h and weekly/monthly windows only when remaining ≤ 20%.
-            guard SessionQuotaNotificationLogic.shouldScheduleRestoreReminder(window: window),
-                  let resetAt = window?.resetsAt else { return }
-            events.append(ResetEvent(providerName: provider.title, quotaName: quota, periodName: period, resetAt: resetAt))
-        }
-        for status in statuses {
-            guard let usage = status.usage else { continue }
-            if usage.groups.isEmpty {
-                append(provider: status.provider, quota: status.provider.title, period: "5 小时额度", window: usage.fiveHour)
-                append(provider: status.provider, quota: status.provider.title, period: "一周额度", window: usage.sevenDay)
-                append(provider: status.provider, quota: status.provider.title, period: "账单周期", window: usage.monthly)
-            } else {
-                for group in usage.groups {
-                    append(provider: status.provider, quota: group.name, period: "5 小时额度", window: group.fiveHour)
-                    append(provider: status.provider, quota: group.name, period: "一周额度", window: group.sevenDay)
-                }
-            }
-        }
-        return events
-    }
-
-    private static func loadPendingResetEvents() -> [ResetEvent] {
-        guard let data = UserDefaults.standard.data(forKey: pendingResetEventsKey) else { return [] }
-        return (try? JSONDecoder().decode([ResetEvent].self, from: data)) ?? []
-    }
-
-    private static func loadScheduledDeviceResetNotifications() -> [String: Date] {
-        guard let data = UserDefaults.standard.data(forKey: scheduledDeviceResetNotificationsKey) else { return [:] }
-        return (try? JSONDecoder().decode([String: Date].self, from: data)) ?? [:]
-    }
-
-    private static func saveScheduledDeviceResetNotifications(_ notifications: [String: Date]) {
-        guard let data = try? JSONEncoder().encode(notifications) else { return }
-        UserDefaults.standard.set(data, forKey: scheduledDeviceResetNotificationsKey)
-    }
-
-    private func savePendingResetEvents() {
-        guard let data = try? JSONEncoder().encode(pendingResetEvents) else { return }
-        UserDefaults.standard.set(data, forKey: Self.pendingResetEventsKey)
-    }
-
-}
-
-private struct ResetEvent: Codable, Sendable {
-    let providerName: String
-    let quotaName: String
-    let periodName: String
-    let resetAt: Date
-
-    var id: String {
-        "reset.\(providerName).\(quotaName).\(periodName).\(Int(resetAt.timeIntervalSince1970))"
-    }
-
-    var notificationScopeID: String {
-        "\(providerName)|\(quotaName)|\(periodName)"
-    }
-
-
-    var notificationIdentifierPrefix: String {
-        "reset.\(providerName).\(quotaName).\(periodName)."
-    }
-}
-
-private extension ProviderUsage {
-    var primaryFiveHour: QuotaWindow? {
-        fiveHour ?? groups.compactMap(\.fiveHour).min(by: { $0.remaining < $1.remaining })
-    }
-
-    var weeklyRemaining: Double {
-        if !groups.isEmpty {
-            return groups.map { $0.sevenDay?.remaining ?? 0 }.max() ?? 0
-        }
-        return sevenDay?.remaining ?? monthly?.remaining ?? 0
+        await deviceNotifications.clearDelivered(identifierPrefixes: plan.recoveredPrefixes)
     }
 }

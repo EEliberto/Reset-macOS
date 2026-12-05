@@ -7,24 +7,26 @@
     <language>zh-Hans</language>
     <item>
       <title>Version 261205</title>
-      <pubDate>Sat, 05 Dec 2026 03:03:21 +0000</pubDate>
-      <sparkle:version>20261205</sparkle:version>
+      <pubDate>Sat, 05 Dec 2026 08:18:55 +0000</pubDate>
+      <sparkle:version>20261205.1</sparkle:version>
       <sparkle:shortVersionString>261205</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
       <description><![CDATA[<body>
   <h2>感谢你使用 Reset!</h2>
   <p>版本号 261205 进行了如下更新和修复：</p>
   <ol>
+    <li>额度重置时间变化时，5 小时和每周提醒会随之调整。额度提前恢复时，会取消原提醒。</li>
+    <li>首次读取额度时，加载动画居中显示，弹窗会在读取完成后展开。</li>
     <li>退出 Gemini 后，Reset! 仍可通过已登录的 Antigravity CLI 刷新额度，授权过期时会显示“令牌需刷新”。</li>
     <li>更新 App 图标，适配浅色和深色外观。</li>
   </ol>
   <p>Reset! 致力于为你的智能体使用带来更好的体验。如果你在使用 Reset! 时遇到任何问题，请在 GitHub 提交 Issue。</p>
 </body>]]></description>
       <enclosure
-        url="https://github.com/EEliberto/Reset-macOS/releases/download/v261205/Reset-261205.zip"
-        length="4319059"
+        url="https://github.com/EEliberto/Reset-macOS/releases/download/v261205-build.1/Reset-261205.zip"
+        length="4311712"
         type="application/octet-stream"
-        sparkle:edSignature="k9Ga8WTSqO6318trnd7PF/VNTQZbbZENhPISgzJeF0+yUoTRI7xwNEDF9KXLUCfgVWNtl1Ml2Zc+Qv5mNjcLCg==" />
+        sparkle:edSignature="t7jETybEIZkemL6yC9+anJhRofL7caqJjPwTFB30X/Sle4OftxLdUabIBiRFmzKW278g3SYi5kTE1R+ZiP6nAw==" />
     </item>
   </channel>
 </rss>
