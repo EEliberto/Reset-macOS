@@ -35,7 +35,7 @@ Reset! 常驻于 Mac 菜单栏，以简洁的圆环显示当前 AI 智能体的�
 - Cursor
 - Gemini（兼容已安装的 Antigravity 与 Antigravity IDE）
 
-## 信息留在这台 Mac 上
+## 隐私保护全内置
 
 Reset! 直接读取各项服务在这台 Mac 上的登录状态和用量信息。数据不会发送到 Reset! 的服务器，也不依赖额外账户或云端协调服务。
 
