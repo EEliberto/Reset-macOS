@@ -1,7 +1,6 @@
-import AppKit
 import Foundation
 
-struct AntigravityQuotaClient {
+struct AntigravityQuotaClient: Sendable {
     struct Connection: Sendable {
         let pid: Int32
         let port: Int
@@ -9,42 +8,45 @@ struct AntigravityQuotaClient {
         var scheme: String = "https"
     }
 
-    private let fileManager = FileManager.default
+    private let cacheURL: URL
+    private let discover: @Sendable () async throws -> [Connection]
+    private let load: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+    init(
+        cacheURL: URL = URL.applicationSupportDirectory.appendingPathComponent("Reset!/antigravity-quota.json"),
+        discover: @escaping @Sendable () async throws -> [Connection] = Self.discoverConnections,
+        load: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = {
+            try await LocalAntigravitySession.shared.data(for: $0)
+        }
+    ) {
+        self.cacheURL = cacheURL
+        self.discover = discover
+        self.load = load
+    }
 
     func fetch() async throws -> ProviderUsage {
         do {
-            let usage = try await fetchLiveQuota()
+            // Starting agy, even for /usage, can launch an interactive OAuth flow.
+            let usage = try await fetchDesktopQuota()
             try? cache(usage)
             return usage
         } catch {
-            switch error {
-            case UsageReadError.unauthorized, UsageReadError.notLoggedIn:
-                try? fileManager.removeItem(at: cacheURL)
-            default:
-                if let cached = cachedUsage() { return cached }
-            }
+            try Task.checkCancellation()
+            if let cached = cachedUsage() { return cached }
             throw error
         }
     }
 
-    private func fetchLiveQuota() async throws -> ProviderUsage {
-        do {
-            return try await fetchDesktopQuota()
-        } catch {
-            guard let cli = await quotaCLI() else { throw error }
-            return try await Self.fetchCLIQuota(at: cli)
-        }
-    }
-
     private func fetchDesktopQuota() async throws -> ProviderUsage {
-        let connections = try await discoverConnections()
+        let connections = try await discover()
         var lastError: Error?
         for connection in connections {
+            try Task.checkCancellation()
             do {
                 let summary = try await request(
                     connection: connection,
                     path: "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-                    body: Data(#"{"forceRefresh":true}"#.utf8)
+                    body: Data(#"{"forceRefresh":false}"#.utf8)
                 )
                 var usage = try Self.parseQuotaSummary(summary)
                 if let status = try? await request(
@@ -69,77 +71,8 @@ struct AntigravityQuotaClient {
         throw lastError ?? UsageReadError.unavailable("Gemini 本机额度服务不可用")
     }
 
-    private func quotaCLI() async -> String? {
-        let installedApp = await MainActor.run {
-            NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.GeminiMacOS")
-        }
-        let candidates = [
-            "/Applications/Gemini.app/Contents/Helpers/agy",
-            installedApp?.appendingPathComponent("Contents/Helpers/agy").path,
-            fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy").path,
-            "/opt/homebrew/bin/agy",
-            "/usr/local/bin/agy",
-        ]
-        return candidates.compactMap { $0 }.first(where: fileManager.isExecutableFile(atPath:))
-    }
-
-    private static func fetchCLIQuota(at path: String) async throws -> ProviderUsage {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                continuation.resume(with: Result { try runQuotaCommand(at: path) })
-            }
-        }
-    }
-
-    private static func runQuotaCommand(at path: String) throws -> ProviderUsage {
-        // Keep stderr separate so diagnostic output cannot invalidate successful JSON.
-        guard let diagnostics = tmpfile() else { throw UsageReadError.unavailable("无法启动 Gemini 额度查询") }
-        defer { fclose(diagnostics) }
-        let errors = FileHandle(fileDescriptor: fileno(diagnostics), closeOnDealloc: false)
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/timeout")
-        process.arguments = ["-k", "1", "16", path, "--output-format", "json", "--print-timeout", "12s", "--print", "/usage"]
-        process.currentDirectoryURL = FileManager.default.temporaryDirectory
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = output
-        process.standardError = errors
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        try errors.seek(toOffset: 0)
-        let diagnostic = String(decoding: try errors.read(upToCount: 65_536) ?? Data(), as: UTF8.self)
-        return try parseCLIQuota(data, exitCode: process.terminationStatus, diagnostic: diagnostic)
-    }
-
-    static func parseCLIQuota(_ data: Data, exitCode: Int32, diagnostic: String) throws -> ProviderUsage {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let envelope = try? decoder.decode(CLIQuotaEnvelope.self, from: data)
-        guard exitCode == 0, envelope?.status == "SUCCESS" else {
-            let message = [envelope?.error, envelope?.response, diagnostic, envelope == nil ? String(decoding: data, as: UTF8.self) : nil]
-                .compactMap { $0 }.joined(separator: " ").lowercased()
-            if ["invalid_grant", "invalid_token", "token_expired", "token expired", "token is expired", "token has expired",
-                "token has been expired", "token has been revoked", "refresh token is invalid"].contains(where: message.contains) {
-                throw UsageReadError.unauthorized("Gemini 授权已失效，请在 agy 中重新登录")
-            }
-            if ["not logged in", "not signed in", "no credentials", "no cached credentials",
-                "no stored credentials", "authentication required", "login required", "please log in", "please run agy login"].contains(where: message.contains) {
-                throw UsageReadError.notLoggedIn("请先在终端运行 agy 并登录 Gemini")
-            }
-            if ["unauthenticated", "401 unauthorized", "http 401", "invalid authentication credentials"].contains(where: message.contains) {
-                throw UsageReadError.unauthorized("Gemini 授权已失效，请在 agy 中重新登录")
-            }
-            throw UsageReadError.unavailable("暂时无法读取 Gemini 额度")
-        }
-        guard let command = envelope?.command, command.name == "usage", let groups = command.data?.groups else {
-            throw UsageReadError.invalidResponse("Gemini CLI 没有返回额度")
-        }
-        return try usage(from: groups)
-    }
-
-    func discoverConnections() async throws -> [Connection] {
-        guard let processList = command("/bin/ps", ["-ax", "-o", "pid=,command="]) else {
+    static func discoverConnections() async throws -> [Connection] {
+        guard let processList = command("/bin/ps", ["-ww", "-U", String(getuid()), "-o", "pid=,command="]) else {
             throw UsageReadError.unavailable("无法枚举 Gemini 进程")
         }
         var results: [Connection] = []
@@ -150,7 +83,7 @@ struct AntigravityQuotaClient {
             if let port = Self.geminiHubPort(in: line), listeningPorts(pid: pid).contains(port) {
                 do {
                     // New hubs publish their connection details in the per-user daemon directory.
-                    let metadata = fileManager.homeDirectoryForCurrentUser
+                    let metadata = FileManager.default.homeDirectoryForCurrentUser
                         .appendingPathComponent(".gemini/antigravity/daemon/hub_\(port).json")
                     if let data = try? Data(contentsOf: metadata),
                        let token = Self.hubToken(in: data, pid: pid, port: port) {
@@ -176,6 +109,8 @@ struct AntigravityQuotaClient {
             }
         }
         results.sort {
+            // Prefer the Gemini desktop hub over older IDE language servers.
+            if $0.scheme != $1.scheme { return $0.scheme == "http" }
             if $0.pid != $1.pid { return $0.pid < $1.pid }
             return $0.port < $1.port
         }
@@ -227,7 +162,7 @@ struct AntigravityQuotaClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
         request.setValue(connection.csrfToken, forHTTPHeaderField: "X-Codeium-Csrf-Token")
-        let (data, response) = try await LocalAntigravitySession.shared.data(for: request)
+        let (data, response) = try await load(request)
         guard let http = response as? HTTPURLResponse else {
             throw UsageReadError.unavailable("Gemini 本机服务没有响应")
         }
@@ -303,7 +238,7 @@ struct AntigravityQuotaClient {
         return nil
     }
 
-    private func listeningPorts(pid: Int32) -> [Int] {
+    private static func listeningPorts(pid: Int32) -> [Int] {
         guard let output = command(
             "/usr/sbin/lsof",
             ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(pid), "-Fn"]
@@ -314,7 +249,7 @@ struct AntigravityQuotaClient {
         })).sorted()
     }
 
-    private func command(_ executable: String, _ arguments: [String]) -> String? {
+    private static func command(_ executable: String, _ arguments: [String]) -> String? {
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -328,13 +263,8 @@ struct AntigravityQuotaClient {
         return String(data: data, encoding: .utf8)
     }
 
-    private var cacheURL: URL {
-        let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("Reset!/antigravity-quota.json")
-    }
-
     private func cache(_ usage: ProviderUsage) throws {
-        try fileManager.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(usage)
         try data.write(to: cacheURL, options: .atomic)
     }
@@ -397,18 +327,6 @@ struct AntigravityQuotaClient {
             }
         }
         return seconds > 0 ? Date().addingTimeInterval(seconds) : nil
-    }
-}
-
-private struct CLIQuotaEnvelope: Decodable {
-    let status: String
-    let response: String?
-    let error: String?
-    let command: Command?
-
-    struct Command: Decodable {
-        let name: String
-        let data: QuotaContainer?
     }
 }
 

@@ -315,34 +315,70 @@ final class ResetTests: XCTestCase {
         XCTAssertEqual(groups[0].sevenDay?.remaining, 0)
     }
 
-    func testHeadlessUsageParsesTheQuotaCommand() throws {
-        let data = Data(#"""
-            {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
-                {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0,
-                 "reset_time":"2026-12-09T12:28:45Z"},{"window":"5h","remaining_fraction":1}]},
-                {"name":"Claude models","buckets":[{"window":"5h","remaining_fraction":0.65}]}
-            ]}}}
-            """#.utf8)
-        let usage = try AntigravityQuotaClient.parseCLIQuota(data, exitCode: 0, diagnostic: "")
-        XCTAssertEqual(usage.groups.map(\.name), ["Gemini Models", "Claude models"])
-        XCTAssertEqual(usage.groups[0].sevenDay?.remaining, 0)
-        XCTAssertNotNil(usage.groups[0].sevenDay?.resetsAt)
-        XCTAssertEqual(usage.groups[0].fiveHour?.remaining, 100)
-        XCTAssertEqual(usage.groups[1].fiveHour?.remaining, 65)
-        XCTAssertNotEqual(usage.isCached, true)
+    @MainActor
+    func testGeminiUsesLocalSummaryThenKeepsOriginalSnapshotAcrossOutage() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = directory.appendingPathComponent("quota.json")
+        let hub = AntigravityQuotaClient.Connection(pid: 42, port: 1234, csrfToken: "test", scheme: "http")
+        let local = AntigravityQuotaClient(cacheURL: cache, discover: { [hub] in [hub] }) { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.host, "127.0.0.1")
+            XCTAssertEqual(url.port, hub.port)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Codeium-Csrf-Token"), hub.csrfToken)
+            if url.lastPathComponent == "GetUserStatus" { throw URLError(.timedOut) }
+            XCTAssertEqual(url.lastPathComponent, "RetrieveUserQuotaSummary")
+            XCTAssertEqual(request.httpBody, Data(#"{"forceRefresh":false}"#.utf8))
+            let data = Data(#"{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remainingFraction":0.7}]}]}"#.utf8)
+            return (data, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+        }
+        let live = try await local.fetch()
+        XCTAssertEqual(live.groups.first?.fiveHour?.remaining, 70)
+        XCTAssertNotEqual(live.isCached, true)
+
+        let offline = AntigravityQuotaClient(cacheURL: cache, discover: { [hub] in [hub] }) { request in
+            XCTAssertEqual(request.url?.host, "127.0.0.1")
+            throw URLError(.timedOut)
+        }
+        for _ in 0..<300 {
+            let cached = try await offline.fetch()
+            XCTAssertEqual(cached.isCached, true)
+            XCTAssertEqual(cached.capturedAt, live.capturedAt)
+            XCTAssertEqual(cached.groups, live.groups)
+        }
+        let recovered = try await local.fetch()
+        XCTAssertNotEqual(recovered.isCached, true)
     }
 
-    func testHeadlessQuotaDistinguishesAuthenticationAndConnectionFailures() {
-        let expired = Data(#"{"status":"ERROR","error":"oauth2: invalid_grant"}"#.utf8)
-        XCTAssertThrowsError(try AntigravityQuotaClient.parseCLIQuota(expired, exitCode: 0, diagnostic: "")) {
-            guard case UsageReadError.unauthorized = $0 else { return XCTFail("Expected expired authorization") }
+    @MainActor
+    func testGeminiWithoutRunningServiceOrCacheStaysUnavailable() async throws {
+        let cache = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let client = AntigravityQuotaClient(cacheURL: cache, discover: { [] }) { _ in
+            XCTFail("No requests without a running service")
+            throw URLError(.notConnectedToInternet)
         }
-        XCTAssertThrowsError(try AntigravityQuotaClient.parseCLIQuota(Data(), exitCode: 1, diagnostic: "authentication required")) {
-            guard case UsageReadError.notLoggedIn = $0 else { return XCTFail("Expected sign-in") }
+        do {
+            _ = try await client.fetch()
+            XCTFail("Expected unavailable")
+        } catch UsageReadError.unavailable {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
+    }
+
+    @MainActor
+    func testGeminiRejectsSignInRedirect() async throws {
+        let session = LocalAntigravitySession.shared
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:1234/"))
+        let login = try XCTUnwrap(URL(string: "https://example.invalid/login"))
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 302, httpVersion: nil,
+                                                     headerFields: ["Location": login.absoluteString]))
+        let task = session.dataTask(with: url)
+        defer { task.cancel() }
+        let redirect = await withCheckedContinuation { continuation in
+            LocalAntigravitySession.delegate.urlSession(
+                session, task: task, willPerformHTTPRedirection: response, newRequest: URLRequest(url: login)
+            ) { continuation.resume(returning: $0) }
         }
-        XCTAssertThrowsError(try AntigravityQuotaClient.parseCLIQuota(Data(), exitCode: 1, diagnostic: "token refresh: network timeout")) {
-            guard case UsageReadError.unavailable = $0 else { return XCTFail("Expected temporary failure") }
-        }
+        XCTAssertNil(redirect)
     }
 
     func testExpiredShortWindowDoesNotHideCachedWeeklyQuota() throws {
