@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 enum UsageReadError: LocalizedError {
     case notLoggedIn(String)
@@ -16,7 +17,9 @@ enum UsageReadError: LocalizedError {
 }
 
 struct LiveUsageReader: Sendable {
-    func read(for provider: ProviderKind) async throws -> ProviderUsage {
+    private let gemini = AntigravityQuotaClient()
+
+    func read(for provider: ProviderKind, manual: Bool = false) async throws -> ProviderUsage {
         switch provider {
         case .chatGPT:
             return try await readChatGPT()
@@ -25,7 +28,7 @@ struct LiveUsageReader: Sendable {
         case .cursor:
             return try await readCursor()
         case .googleAntigravity:
-            return try await readAntigravity()
+            return try await gemini.fetch(manual: manual)
         }
     }
 
@@ -54,9 +57,20 @@ struct LiveUsageReader: Sendable {
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("no-cache", forHTTPHeaderField: "Pragma")
         request.setValue("Reset/0.1", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        try validate(response, provider: .chatGPT)
-        return try parseChatGPT(data)
+        let cache = ChatGPTQuotaCache(accountID: auth.tokens.accountID)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            try validate(response, provider: .chatGPT)
+            let usage = try parseChatGPT(data)
+            try? cache.save(usage)
+            return usage
+        } catch UsageReadError.unauthorized(let message) {
+            throw UsageReadError.unauthorized(message)
+        } catch {
+            try Task.checkCancellation()
+            if let cached = cache.load() { return cached }
+            throw error
+        }
     }
 
     private func readCursor() async throws -> ProviderUsage {
@@ -255,10 +269,6 @@ struct LiveUsageReader: Sendable {
         return ProviderUsage(provider: .claudeCode, fiveHour: five, sevenDay: seven, monthly: nil, capturedAt: Date(), api: api)
     }
 
-    private func readAntigravity() async throws -> ProviderUsage {
-        try await AntigravityQuotaClient().fetch()
-    }
-
     private func parseFlexibleDate(_ value: String?) -> Date? {
         guard let value, !value.isEmpty else { return nil }
         let fractional = ISO8601DateFormatter()
@@ -358,6 +368,35 @@ final class LocalAntigravitySession: NSObject, URLSessionTaskDelegate, @unchecke
             return
         }
         completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+}
+
+struct ChatGPTQuotaCache: Sendable {
+    private let url: URL
+    private let account: Data
+
+    private struct Snapshot: Codable {
+        let account: Data
+        let usage: ProviderUsage
+    }
+
+    init(accountID: String, url: URL = URL.applicationSupportDirectory.appendingPathComponent("Reset!/chatgpt-quota.json")) {
+        self.url = url
+        account = Data(SHA256.hash(data: Data(accountID.utf8)))
+    }
+
+    func save(_ usage: ProviderUsage) throws {
+        guard usage.provider == .chatGPT, usage.isCached != true else { return }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(Snapshot(account: account, usage: usage))
+        try data.write(to: url, options: .atomic)
+    }
+
+    func load(now: Date = Date()) -> ProviderUsage? {
+        guard let data = try? Data(contentsOf: url),
+              let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data),
+              snapshot.account == account, snapshot.usage.provider == .chatGPT else { return nil }
+        return snapshot.usage.cachedSnapshot(now: now)
     }
 }
 

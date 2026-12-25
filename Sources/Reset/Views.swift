@@ -102,7 +102,7 @@ struct MenuBarView: View {
                 }
                 Spacer(minLength: 12)
                 HStack(alignment: .center, spacing: 8) {
-                    Button { Task { await model.refresh() } } label: {
+                    Button { Task { await model.refresh(manual: true) } } label: {
                         Group {
                             if model.isRefreshing {
                                 ProgressView().controlSize(.small)
@@ -242,6 +242,8 @@ struct QuotaCard: View {
                 } else if usage.groups.isEmpty {
                     if let fiveHour = usage.fiveHour {
                         QuotaMetric(title: "5 小时内额度", window: fiveHour, tint: tint, gradient: tintGradient)
+                    } else if usage.fiveHourPending == true {
+                        PendingSessionQuota()
                     }
                     if let longWindow = usage.sevenDay ?? usage.monthly {
                         QuotaMetric(
@@ -301,6 +303,21 @@ struct QuotaCard: View {
 }
 
 
+private struct PendingSessionQuota: View {
+    var groupName: String? = nil
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let groupName { Text(groupName).lineLimit(1) }
+            Text("5 小时内额度")
+            Spacer()
+            Text("待更新")
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+    }
+}
+
 private struct AntigravityCompactQuotaList: View {
     let groups: [QuotaGroup]
 
@@ -316,6 +333,8 @@ private struct AntigravityCompactQuotaList: View {
                 if let window = group.fiveHour {
                     AntigravityCompactQuotaRow(groupName: label, quotaName: "5 小时内额度",
                                                window: window, gradient: gradient)
+                } else if group.fiveHourPending == true {
+                    PendingSessionQuota(groupName: label)
                 }
                 if let window = group.sevenDay {
                     AntigravityCompactQuotaRow(groupName: label, quotaName: "一周额度",

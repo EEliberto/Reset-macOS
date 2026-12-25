@@ -4,24 +4,20 @@ import Foundation
 struct AgentDetector: Sendable {
     private let usageReader = LiveUsageReader()
 
-    func detect(providers: [ProviderKind] = ProviderKind.allCases) async -> [AgentStatus] {
+    func detect(providers: [ProviderKind] = ProviderKind.allCases, manual: Bool = false) async -> [AgentStatus] {
         await withTaskGroup(of: AgentStatus.self, returning: [AgentStatus].self) { group in
             for provider in providers {
-                group.addTask { await detect(provider) }
+                group.addTask { await detect(provider, manual: manual) }
             }
             return await group.reduce(into: []) { $0.append($1) }.sorted { $0.provider.rawValue < $1.provider.rawValue }
         }
     }
 
-    private func detect(_ provider: ProviderKind) async -> AgentStatus {
+    private func detect(_ provider: ProviderKind, manual: Bool) async -> AgentStatus {
         // URL requests have their own request timeout. Do not wrap detection in
         // a task group timeout: structured task groups wait for a non-cooperative
         // child to finish on scope exit, which can leave the menu permanently
         // loading after a failed refresh.
-        await detectWithoutTimeout(provider)
-    }
-
-    private func detectWithoutTimeout(_ provider: ProviderKind) async -> AgentStatus {
         let path = await executablePath(for: provider)
         guard let path else {
             return AgentStatus(provider: provider, state: .notInstalled, executable: nil, usage: nil, detail: "未找到 \(provider.title) 的 CLI 或应用")
@@ -29,7 +25,7 @@ struct AgentDetector: Sendable {
         switch provider {
         case .chatGPT, .claudeCode, .cursor, .googleAntigravity:
             do {
-                let usage = try await usageReader.read(for: provider)
+                let usage = try await usageReader.read(for: provider, manual: manual)
                 if usage.isCached == true {
                     return AgentStatus(provider: provider, state: .cached, executable: path, usage: usage,
                                        detail: usage.capturedAt.formatted(date: .abbreviated, time: .shortened))

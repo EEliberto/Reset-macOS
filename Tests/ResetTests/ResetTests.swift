@@ -321,7 +321,10 @@ final class ResetTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let cache = directory.appendingPathComponent("quota.json")
         let hub = AntigravityQuotaClient.Connection(pid: 42, port: 1234, csrfToken: "test", scheme: "http")
-        let local = AntigravityQuotaClient(cacheURL: cache, discover: { [hub] in [hub] }) { request in
+        let local = AntigravityQuotaClient(cacheURL: cache, discover: { [hub] in [hub] }, standalone: {
+            XCTFail("Do not run the CLI when the desktop summary is available")
+            throw URLError(.notConnectedToInternet)
+        }) { request in
             let url = try XCTUnwrap(request.url)
             XCTAssertEqual(url.host, "127.0.0.1")
             XCTAssertEqual(url.port, hub.port)
@@ -336,7 +339,9 @@ final class ResetTests: XCTestCase {
         XCTAssertEqual(live.groups.first?.fiveHour?.remaining, 70)
         XCTAssertNotEqual(live.isCached, true)
 
-        let offline = AntigravityQuotaClient(cacheURL: cache, discover: { [hub] in [hub] }) { request in
+        let offline = AntigravityQuotaClient(cacheURL: cache, discover: { [hub] in [hub] }, standalone: {
+            throw URLError(.notConnectedToInternet)
+        }) { request in
             XCTAssertEqual(request.url?.host, "127.0.0.1")
             throw URLError(.timedOut)
         }
@@ -353,7 +358,9 @@ final class ResetTests: XCTestCase {
     @MainActor
     func testGeminiWithoutRunningServiceOrCacheStaysUnavailable() async throws {
         let cache = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let client = AntigravityQuotaClient(cacheURL: cache, discover: { [] }) { _ in
+        let client = AntigravityQuotaClient(cacheURL: cache, discover: { [] }, standalone: {
+            throw UsageReadError.unavailable("Offline")
+        }) { _ in
             XCTFail("No requests without a running service")
             throw URLError(.notConnectedToInternet)
         }
@@ -381,6 +388,86 @@ final class ResetTests: XCTestCase {
         XCTAssertNil(redirect)
     }
 
+    func testGeminiOnlySupportsDedicatedUsageVersions() {
+        XCTAssertFalse(GeminiUsageCommand.supportsUsage("1.1.4"))
+        XCTAssertFalse(GeminiUsageCommand.supportsUsage("1.5.21"))
+        XCTAssertFalse(GeminiUsageCommand.supportsUsage("unknown"))
+        XCTAssertTrue(GeminiUsageCommand.supportsUsage("1.5.22"))
+        XCTAssertTrue(GeminiUsageCommand.supportsUsage("1.6.3\n"))
+    }
+
+    @MainActor
+    func testGeminiStandaloneUsageWorksWithBothDesktopAppsClosed() async throws {
+        let cache = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let report = Data(#"""
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+                {"window":"weekly","remaining_fraction":0.75},
+                {"window":"5h","remaining_fraction":0,"reset_time":"2031-12-25T15:25:11Z"}
+            ]}
+        ]}}}
+        """#.utf8)
+        let client = AntigravityQuotaClient(cacheURL: cache, discover: { [] }, standalone: {
+            try AntigravityQuotaClient.parseStandaloneQuota(report)
+        })
+        let live = try await client.fetch()
+        XCTAssertNotEqual(live.isCached, true)
+        XCTAssertEqual(live.groups.first?.fiveHour?.remaining, 0)
+        XCTAssertNotNil(live.groups.first?.fiveHour?.resetsAt)
+        XCTAssertEqual(live.groups.first?.sevenDay?.remaining, 75)
+        let offline = AntigravityQuotaClient(cacheURL: cache, discover: { [] }, standalone: {
+            throw URLError(.notConnectedToInternet)
+        })
+        let cached = try await offline.fetch()
+        XCTAssertEqual(cached.isCached, true)
+        XCTAssertEqual(cached.groups, live.groups)
+    }
+
+    @MainActor
+    func testSilentFailureBacksOffAndAllowsManualRetry() async throws {
+        actor Counter {
+            var calls = 0
+            func read() throws -> ProviderUsage {
+                calls += 1
+                throw UsageReadError.notLoggedIn("Signed out")
+            }
+        }
+        let counter = Counter()
+        let reader = GeminiStandaloneReader { try await counter.read() }
+        for _ in 0..<300 {
+            do {
+                _ = try await reader.fetch()
+                XCTFail("Unexpected quota")
+            } catch UsageReadError.notLoggedIn {}
+        }
+        let afterAutomatic = await counter.calls
+        XCTAssertEqual(afterAutomatic, 1)
+        _ = try? await reader.fetch(manual: true)
+        let afterManual = await counter.calls
+        XCTAssertEqual(afterManual, 2)
+    }
+
+    func testChatGPTCacheKeepsBothWindowsAndIsolatesAccounts() throws {
+        let cache = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let first = ChatGPTQuotaCache(accountID: "first", url: cache)
+        let other = ChatGPTQuotaCache(accountID: "other", url: cache)
+        let now = Date()
+        try first.save(ProviderUsage(provider: .chatGPT,
+            fiveHour: QuotaWindow(utilization: 30, resetsAt: now.addingTimeInterval(120), windowSeconds: 18000),
+            sevenDay: QuotaWindow(utilization: 60, resetsAt: nil, windowSeconds: 604800), capturedAt: now))
+        XCTAssertNil(other.load())
+        let cached = try XCTUnwrap(first.load(now: now.addingTimeInterval(60)))
+        XCTAssertEqual(cached.fiveHour?.remaining, 70)
+        XCTAssertEqual(cached.sevenDay?.remaining, 40)
+        XCTAssertEqual(cached.isCached, true)
+        let later = try XCTUnwrap(first.load(now: now.addingTimeInterval(121)))
+        XCTAssertNil(later.fiveHour)
+        XCTAssertEqual(later.fiveHourPending, true)
+        XCTAssertEqual(later.sevenDay?.remaining, 40)
+    }
+
     func testExpiredShortWindowDoesNotHideCachedWeeklyQuota() throws {
         let now = Date()
         let usage = ProviderUsage(provider: .googleAntigravity, capturedAt: now.addingTimeInterval(-60), groups: [
@@ -390,6 +477,7 @@ final class ResetTests: XCTestCase {
         let cached = AntigravityQuotaClient.decodeCachedUsage(try JSONEncoder().encode(usage), now: now)
         XCTAssertEqual(cached?.isCached, true)
         XCTAssertNil(cached?.groups.first?.fiveHour)
+        XCTAssertEqual(cached?.groups.first?.fiveHourPending, true)
         XCTAssertEqual(cached?.groups.first?.sevenDay?.remaining, 80)
     }
 

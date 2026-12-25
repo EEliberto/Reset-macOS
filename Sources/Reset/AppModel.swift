@@ -92,6 +92,7 @@ final class AppModel: ObservableObject {
     private let deviceNotifications = DeviceNotificationClient()
     private var autoRefreshTask: Task<Void, Never>?
     private var refreshPending = false
+    private var manualRefreshPending = false
     private let observerStore = AppModelObserverStore()
 
     private static let deviceNotificationsKey = "deviceNotificationsEnabled"
@@ -213,7 +214,7 @@ final class AppModel: ObservableObject {
     var menuUsageFraction: Double {
         guard let activeProvider else { return 0 }
         if let usage = statuses.first(where: { $0.provider == activeProvider })?.usage {
-            return usage.isCached == true ? 0 : menuFraction(for: usage)
+            return menuFraction(for: usage)
         }
         guard statuses.isEmpty, activeProvider != .googleAntigravity else { return 0 }
         let cache = UserDefaults.standard.dictionary(forKey: Self.menuUsageCacheKey) as? [String: Double]
@@ -222,7 +223,7 @@ final class AppModel: ObservableObject {
 
     var menuUsageIsKnown: Bool {
         guard let activeProvider else { return false }
-        if let usage = statuses.first(where: { $0.provider == activeProvider })?.usage { return usage.isCached != true }
+        if statuses.first(where: { $0.provider == activeProvider })?.usage != nil { return true }
         guard statuses.isEmpty, activeProvider != .googleAntigravity else { return false }
         let cache = UserDefaults.standard.dictionary(forKey: Self.menuUsageCacheKey) as? [String: Double]
         return cache?[activeProvider.rawValue] != nil
@@ -231,7 +232,7 @@ final class AppModel: ObservableObject {
     var menuUsageUsesAPI: Bool {
         guard let activeProvider else { return false }
         if let usage = statuses.first(where: { $0.provider == activeProvider })?.usage {
-            return usage.isCached != true && isUsingAPI(usage)
+            return isUsingAPI(usage)
         }
         guard statuses.isEmpty, activeProvider != .googleAntigravity else { return false }
         let cache = UserDefaults.standard.dictionary(forKey: Self.menuAPICacheKey) as? [String: Bool]
@@ -329,16 +330,17 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(providerOrder.map(\.rawValue), forKey: Self.orderKey)
     }
 
-    func refresh() async {
+    func refresh(manual: Bool = false) async {
         guard !isRefreshing else {
             refreshPending = true
+            manualRefreshPending = manualRefreshPending || manual
             return
         }
         isRefreshing = true
         message = "正在更新额度…"
         let previousStatuses = statuses
         let providers = ProviderKind.allCases.filter { providerEnabled($0) }
-        statuses = await detector.detect(providers: providers).filter { providerEnabled($0.provider) }
+        statuses = await detector.detect(providers: providers, manual: manual).filter { providerEnabled($0.provider) }
         statuses = statuses.map { status in
             var enriched = status
             let previous = previousStatuses.first { $0.provider == status.provider }
@@ -356,8 +358,10 @@ final class AppModel: ObservableObject {
         isRefreshing = false
         message = statuses.isEmpty ? "没有发现 Agent" : "已更新额度状态"
         if refreshPending {
+            let manual = manualRefreshPending
             refreshPending = false
-            await refresh()
+            manualRefreshPending = false
+            await refresh(manual: manual)
         }
     }
 

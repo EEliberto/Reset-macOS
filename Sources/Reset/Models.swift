@@ -276,6 +276,32 @@ struct ProviderUsage: Codable, Equatable, Sendable {
     var apiActive: Bool? = nil
     var cursorAutoComposer: QuotaWindow? = nil
     var cursorAPI: QuotaWindow? = nil
+    var fiveHourPending: Bool? = nil
+
+    func cachedSnapshot(now: Date) -> ProviderUsage? {
+        guard capturedAt <= now else { return nil }
+        func valid(_ window: QuotaWindow?) -> QuotaWindow? {
+            guard let window, window.windowSeconds > 0 else { return nil }
+            let end = capturedAt.addingTimeInterval(TimeInterval(window.windowSeconds))
+            return now < min(end, window.resetsAt ?? end) ? window : nil
+        }
+        var copy = self
+        copy.fiveHour = valid(fiveHour)
+        copy.sevenDay = valid(sevenDay)
+        copy.monthly = valid(monthly)
+        copy.api = valid(api)
+        if fiveHour != nil && copy.fiveHour == nil { copy.fiveHourPending = true }
+        copy.groups = groups.compactMap { group in
+            let five = valid(group.fiveHour)
+            let weekly = valid(group.sevenDay)
+            guard five != nil || weekly != nil else { return nil }
+            return QuotaGroup(name: group.name, fiveHour: five, sevenDay: weekly,
+                              fiveHourPending: group.fiveHour != nil && five == nil ? true : nil)
+        }
+        guard copy.fiveHour != nil || copy.sevenDay != nil || copy.monthly != nil || !copy.groups.isEmpty else { return nil }
+        copy.isCached = true
+        return copy
+    }
 
     /// A zero balance represents unavailable credits, not a quota worth showing.
     var displayableAPIWindow: QuotaWindow? {
@@ -299,6 +325,7 @@ struct QuotaGroup: Identifiable, Codable, Equatable, Sendable {
     var name: String
     var fiveHour: QuotaWindow?
     var sevenDay: QuotaWindow?
+    var fiveHourPending: Bool? = nil
 
     var id: String { name }
 }
