@@ -7,8 +7,8 @@
     <language>zh-Hans</language>
     <item>
       <title>Version 261225</title>
-      <pubDate>Fri, 25 Dec 2026 10:57:43 +0000</pubDate>
-      <sparkle:version>20261225.1</sparkle:version>
+      <pubDate>Fri, 25 Dec 2026 15:51:22 +0000</pubDate>
+      <sparkle:version>20261225.2</sparkle:version>
       <sparkle:shortVersionString>261225</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
       <description><![CDATA[<body>
@@ -17,14 +17,16 @@
   <ol>
     <li>修复仅安装 Antigravity 时，退出应用后无法刷新额度的问题。</li>
     <li>修复 Claude 部分额度不显示的问题，网络中断或查询受限时保留仍有效的额度。</li>
+    <li>将 Cursor 更新为 Grok（兼容 Grok Build、Grok Bot 与 Cursor），支持本地加密令牌解密、每周共享额度与预付余额读取。</li>
+    <li>优化 Agent 图标的 Retina 显示清晰度，修复模糊与锯齿问题。</li>
   </ol>
   <p>Reset! 致力于为你的智能体使用带来更好的体验。如果你在使用 Reset! 时遇到任何问题，请在 GitHub 提交 Issue。</p>
 </body>]]></description>
       <enclosure
-        url="https://github.com/EEliberto/Reset-macOS/releases/download/v261225-build.1/Reset-261225.zip"
-        length="4496231"
+        url="https://github.com/EEliberto/Reset-macOS/releases/download/v261225/Reset-261225.zip"
+        length="4633139"
         type="application/octet-stream"
-        sparkle:edSignature="tlt5vEMggudymPK1aALglCrwVJEuJxSox/CgbKEkLawKl88GjFyHD3KvkzUgVEb97yAW1tdsyPU6iNl6h5DzBw==" />
+        sparkle:edSignature="opE9UmNwxyq+Ik83Pnn4CMjkiEyWH7ymbqbrwUppxymPQp4HUKxnt9RollAFBofFUdpVHQr/6NHBloQvsVdKAA==" />
     </item>
   </channel>
 </rss>
