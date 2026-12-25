@@ -4,8 +4,8 @@ import SwiftUI
 enum ProviderKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case claudeCode = "cc"
     case chatGPT = "chatgpt"
+    // Keep the persisted IDs so existing preferences and quota caches survive renames.
     case cursor
-    // Keep the persisted ID so existing preferences and quota caches survive the rename.
     case googleAntigravity = "antigravity"
 
     var id: String { rawValue }
@@ -13,7 +13,7 @@ enum ProviderKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         switch self {
         case .claudeCode: "Claude"
         case .chatGPT: "ChatGPT"
-        case .cursor: "Cursor"
+        case .cursor: "Grok"
         case .googleAntigravity: "Gemini"
         }
     }
@@ -22,7 +22,7 @@ enum ProviderKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         switch self {
         case .claudeCode: "Anthropic"
         case .chatGPT: "OpenAI"
-        case .cursor: "Anysphere"
+        case .cursor: "xAI"
         case .googleAntigravity: "Google"
         }
     }
@@ -31,7 +31,7 @@ enum ProviderKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         switch self {
         case .claudeCode: "claude"
         case .chatGPT: "chatgpt"
-        case .cursor: "cursor"
+        case .cursor: "grok"
         case .googleAntigravity: "gemini"
         }
     }
@@ -40,7 +40,7 @@ enum ProviderKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         switch self {
         case .claudeCode: .orange
         case .chatGPT: .mint
-        case .cursor: .indigo
+        case .cursor: Color(red: 0.42, green: 0.48, blue: 0.56)
         case .googleAntigravity: .blue
         }
     }
@@ -53,7 +53,7 @@ enum ProviderKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         case .chatGPT:
             [Color(red: 0.18, green: 0.72, blue: 0.66), Color(red: 0.30, green: 0.82, blue: 0.72)]
         case .cursor:
-            [Color(red: 0.30, green: 0.25, blue: 0.85), Color(red: 0.52, green: 0.42, blue: 0.95)]
+            [Color(red: 0.30, green: 0.35, blue: 0.42), Color(red: 0.54, green: 0.60, blue: 0.68)]
         case .googleAntigravity:
             [Color(red: 0.18, green: 0.48, blue: 0.98), Color(red: 0.34, green: 0.74, blue: 1.0)]
         }
@@ -63,7 +63,7 @@ enum ProviderKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         switch self {
         case .claudeCode: ["claude"]
         case .chatGPT: ["codex"]
-        case .cursor: ["cursor-agent", "cursor"]
+        case .cursor: ["grok-build", "cursor-agent", "cursor"]
         case .googleAntigravity: ["agy", "agy-ide", "antigravity", "antigravity-cli"]
         }
     }
@@ -75,7 +75,12 @@ enum ProviderKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
             "/Applications/ChatGPT.app/Contents/Resources/codex-cli",
             "/Applications/ChatGPT.app/Contents/Resources/codex"
         ]
-        case .cursor: ["/Applications/Cursor.app/Contents/MacOS/Cursor"]
+        case .cursor: [
+            "/Applications/Grok Build.app/Contents/MacOS/Cursor",
+            "/Applications/Grok Build.app/Contents/MacOS/Grok Build",
+            "/Applications/Cursor.app/Contents/MacOS/Cursor",
+            "/Applications/Grok Bot.app/Contents/MacOS/Grok Bot"
+        ]
         case .googleAntigravity: [
             "/Applications/Gemini.app/Contents/MacOS/Gemini",
             "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
@@ -97,7 +102,14 @@ enum ProviderKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         case .claudeCode:
             ["/.local/bin/claude", "/claude", "claude-code"]
         case .cursor:
-            ["cursor.app/contents/macos/cursor", "cursor-agent"]
+            [
+                "grok build.app/contents/macos/cursor",
+                "grok build.app/contents/macos/grok build",
+                "cursor.app/contents/macos/cursor",
+                "grok bot.app/contents/macos/grok bot",
+                "grok-build",
+                "cursor-agent"
+            ]
         case .googleAntigravity:
             [
                 "gemini.app/contents/macos/gemini",
@@ -115,7 +127,7 @@ enum ProviderKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendab
         switch self {
         case .chatGPT: ["com.openai.codex"]
         case .claudeCode: ["com.anthropic.claudefordesktop"]
-        case .cursor: ["com.todesktop.230313mzl4w4u92"]
+        case .cursor: ["com.todesktop.230313mzl4w4u92", "com.anysphere.sand"]
         case .googleAntigravity: [
             "com.google.GeminiMacOS",
             "com.google.antigravity",
@@ -276,6 +288,8 @@ struct ProviderUsage: Codable, Equatable, Sendable {
     var apiActive: Bool? = nil
     var cursorAutoComposer: QuotaWindow? = nil
     var cursorAPI: QuotaWindow? = nil
+    var grokPrepaidUSD: Double? = nil
+    var grokBot: QuotaWindow? = nil
     var fiveHourPending: Bool? = nil
 
     func cachedSnapshot(now: Date) -> ProviderUsage? {
@@ -396,6 +410,9 @@ struct ResetReminderPlan {
                 collect(usage.fiveHour, quota: name, period: "5 小时额度", eligible: longer?.isDepleted != true)
                 collect(usage.sevenDay, quota: name, period: "一周额度")
                 collect(usage.monthly, quota: name, period: "账单周期")
+                collect(usage.cursorAutoComposer, quota: "Grok + Composer", period: "账单周期")
+                collect(usage.cursorAPI, quota: "其他模型 API", period: "账单周期")
+                collect(usage.grokBot, quota: "Grok Bot", period: "一周额度")
             } else {
                 for group in usage.groups {
                     collect(group.fiveHour, quota: group.name, period: "5 小时额度", eligible: group.sevenDay?.isDepleted != true)

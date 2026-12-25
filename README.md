@@ -32,7 +32,7 @@ Reset! 常驻于 Mac 菜单栏，以简洁的圆环显示当前 AI 智能体的�
 
 - Codex（ChatGPT）
 - Claude
-- Cursor
+- Grok（兼容已安装的 Grok Build、Grok Bot 与 Cursor）
 - Gemini（兼容已安装的 Antigravity 与 Antigravity IDE）
 
 ## 隐私保护全内置

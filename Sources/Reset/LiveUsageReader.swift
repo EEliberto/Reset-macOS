@@ -21,6 +21,7 @@ enum UsageReadError: LocalizedError {
 struct LiveUsageReader: Sendable {
     private let gemini = AntigravityQuotaClient()
     private let claude = ClaudeQuotaReader()
+    private let grok = GrokQuotaClient()
 
     func read(for provider: ProviderKind, manual: Bool = false) async throws -> ProviderUsage {
         switch provider {
@@ -30,7 +31,7 @@ struct LiveUsageReader: Sendable {
             let credential = try readClaudeCredential(manual: manual)
             return try await claude.fetch(credential.claudeAIOAuth)
         case .cursor:
-            return try await readCursor()
+            return try await grok.fetch(manual: manual)
         case .googleAntigravity:
             return try await gemini.fetch(manual: manual)
         }
@@ -75,81 +76,6 @@ struct LiveUsageReader: Sendable {
             if let cached = cache.load() { return cached }
             throw error
         }
-    }
-
-    private func readCursor() async throws -> ProviderUsage {
-        let databaseURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Cursor/User/globalStorage/state.vscdb")
-        let query = "select value from ItemTable where key='cursorAuth/accessToken';"
-        let token = try readSQLiteValue(databaseURL: databaseURL, query: query)
-        guard !token.isEmpty else {
-            throw UsageReadError.notLoggedIn("Cursor 未登录或本地没有 access token")
-        }
-
-        var request = URLRequest(url: URL(string: "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage")!)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 12
-        request.httpBody = Data("{}".utf8)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("3.10.20", forHTTPHeaderField: "x-cursor-client-version")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        try validate(response, provider: .cursor)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let planUsage = root["planUsage"] as? [String: Any] else {
-            throw UsageReadError.invalidResponse("Cursor 额度响应缺少 planUsage")
-        }
-        let reset = (root["billingCycleEnd"] as? NSNumber).flatMap { Date(timeIntervalSince1970: $0.doubleValue / 1000) }
-            ?? (root["billingCycleEnd"] as? String).flatMap { Double($0).map { Date(timeIntervalSince1970: $0 / 1000) } }
-        let seconds = reset.map { max(1, Int($0.timeIntervalSinceNow)) } ?? 30 * 86400
-        func meter(_ key: String) -> QuotaWindow? {
-            guard let used = planUsage[key] as? NSNumber else { return nil }
-            return QuotaWindow(utilization: used.doubleValue, resetsAt: reset, windowSeconds: seconds)
-        }
-        guard let autoComposer = meter("autoPercentUsed"),
-              let cursorAPI = meter("apiPercentUsed") else {
-            throw UsageReadError.invalidResponse("Cursor 额度响应缺少 Auto + Composer 或 API 用量")
-        }
-        let tier = (try? readSQLiteValue(
-            databaseURL: databaseURL,
-            query: "select value from ItemTable where key='cursorAuth/stripeMembershipType';"
-        )) ?? (root["planType"] as? String)
-            ?? (root["membershipType"] as? String)
-            ?? (planUsage["planType"] as? String)
-        return ProviderUsage(
-            provider: .cursor,
-            fiveHour: nil,
-            sevenDay: nil,
-            monthly: nil,
-            capturedAt: Date(),
-            subscriptionTier: tier,
-            cursorAutoComposer: autoComposer,
-            cursorAPI: cursorAPI
-        )
-    }
-
-    private func readSQLiteValue(databaseURL: URL, query: String) throws -> String {
-        let output = Pipe()
-        let error = Pipe()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-        process.arguments = ["-readonly", databaseURL.path, query]
-        process.standardOutput = output
-        process.standardError = error
-        do {
-            try process.run()
-        } catch {
-            throw UsageReadError.notLoggedIn("无法读取 Cursor 本地登录状态")
-        }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0,
-              let value = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty else {
-            throw UsageReadError.notLoggedIn("Cursor 未登录或本地状态数据库不可读")
-        }
-        return value
     }
 
     // Missing credentials or a 403 are not evidence that an account is on Free.

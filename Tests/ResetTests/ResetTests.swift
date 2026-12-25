@@ -1,3 +1,5 @@
+import CommonCrypto
+import SQLite3
 import XCTest
 @testable import Reset
 
@@ -656,6 +658,257 @@ final class ResetTests: XCTestCase {
         XCTAssertFalse(AppUpdateChecker.isRemoteVersionNewer("270718", than: "270718"))
         XCTAssertFalse(AppUpdateChecker.isRemoteVersionNewer("260713", than: "270718"))
         XCTAssertEqual(AppUpdateChecker.normalizeVersion("v270718"), "270718")
+    }
+
+    func testGrokKeepsLegacyIdentityAndSupportsBothApps() throws {
+        let provider = ProviderKind.cursor
+        XCTAssertEqual(provider.title, "Grok")
+        XCTAssertEqual(provider.company, "xAI")
+        XCTAssertEqual(provider.iconResource, "grok")
+        XCTAssertEqual(provider.rawValue, "cursor")
+        XCTAssertEqual(try JSONDecoder().decode(ProviderKind.self, from: Data(#""cursor""#.utf8)), provider)
+        XCTAssertTrue(provider.applicationPaths.contains("/Applications/Grok Build.app/Contents/MacOS/Cursor"))
+        XCTAssertTrue(provider.applicationPaths.contains("/Applications/Cursor.app/Contents/MacOS/Cursor"))
+        XCTAssertTrue(provider.applicationPaths.contains("/Applications/Grok Bot.app/Contents/MacOS/Grok Bot"))
+        XCTAssertTrue(provider.desktopBundleIdentifiers.contains("com.todesktop.230313mzl4w4u92"))
+        XCTAssertTrue(provider.desktopBundleIdentifiers.contains("com.anysphere.sand"))
+        XCTAssertNotNil(Bundle.main.url(forResource: "grok", withExtension: "png", subdirectory: "AgentIcons")
+            ?? Bundle.main.url(forResource: "grok", withExtension: "png"))
+    }
+
+    @MainActor
+    func testAllAgentIconsRenderAtExactRetinaPixels() throws {
+        for provider in ProviderKind.allCases {
+            let normal = try XCTUnwrap(AgentIconRenderer.cgImage(for: provider, size: 38, scale: 2.0, dimmed: false))
+            XCTAssertEqual(normal.width, 76)
+            XCTAssertEqual(normal.height, 76)
+            let dimmed = try XCTUnwrap(AgentIconRenderer.cgImage(for: provider, size: 38, scale: 2.0, dimmed: true))
+            XCTAssertEqual(dimmed.width, 76)
+            XCTAssertEqual(dimmed.height, 76)
+        }
+    }
+
+    func testGrokSafeStorageDecryptsTokenAndRespectsBackgroundPolicy() async throws {
+        let password = Data("mock-safe-storage-secret".utf8)
+        let key = try XCTUnwrap(GrokSafeStorage.deriveKey(from: password))
+        let plaintextJWT = "header.payload.signature"
+        let encrypted = try encryptSafeStorageToken(plaintextJWT, key: key)
+
+        let storage = GrokSafeStorage(service: "Cursor Safe Storage", accounts: ["Cursor Key", "Cursor"]) { account, allowInteraction in
+            if account == "Cursor Key" { return .missing }
+            if account == "Cursor" { return allowInteraction ? .found(password) : .authorizationRequired }
+            return .missing
+        }
+
+        let client = GrokQuotaClient(
+            buildStorage: storage,
+            readCandidates: { [.init(source: .grokBuild, rawAccessToken: encrypted, membershipType: "premium")] },
+            load: { request in
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(plaintextJWT)")
+                let url = try XCTUnwrap(request.url)
+                let body: Data
+                switch url.lastPathComponent {
+                case "GetPlanInfo":
+                    body = Data(#"{"isMerged":true,"planInfo":{"planName":"premium","includedUsagePeriod":"INCLUDED_USAGE_PERIOD_WEEKLY","includedUsageResetsAt":"1800604800000"}}"#.utf8)
+                case "GetCurrentPeriodUsage":
+                    XCTAssertEqual(request.httpBody, Data(#"{"personalScope":true}"#.utf8))
+                    body = Data(#"{"billingCycleEnd":"1800604800000","planUsage":{"totalPercentUsed":24.5}}"#.utf8)
+                case "GetUserPrepaidBilling":
+                    body = Data(#"{"billingMode":"PREPAID_BILLING_MODE_PREPAID","eligible":true,"availableCents":"1446","fundedCents":"2000"}"#.utf8)
+                case "GetSandUsageStatus":
+                    body = Data(#"{"usagePercent":24.5,"isUnified":true}"#.utf8)
+                default:
+                    XCTFail("Unexpected endpoint \(url)")
+                    body = Data("{}".utf8)
+                }
+                return (body, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+            }
+        )
+
+        do {
+            _ = try await client.fetch(manual: false)
+            XCTFail("Background refresh must not prompt Keychain")
+        } catch UsageReadError.unavailable {}
+
+        let usage = try await client.fetch(manual: true)
+        XCTAssertEqual(usage.provider, .cursor)
+        XCTAssertEqual(usage.subscriptionTier, "premium")
+        XCTAssertEqual(usage.sevenDay?.remaining ?? -1, 75.5, accuracy: 0.001)
+        XCTAssertEqual(usage.sevenDay?.resetsAt?.timeIntervalSince1970, 1_800_604_800)
+        XCTAssertEqual(usage.grokPrepaidUSD ?? -1, 14.46, accuracy: 0.001)
+        XCTAssertEqual(usage.api?.remaining ?? -1, 72.3, accuracy: 0.001)
+
+        // Subsequent background refresh uses the cached derived AES key in memory.
+        let cachedUsage = try await client.fetch(manual: false)
+        XCTAssertEqual(cachedUsage.sevenDay?.remaining ?? -1, 75.5, accuracy: 0.001)
+    }
+
+    func testGrokSQLiteReadsPlainAndUTF16LEBlobValues() throws {
+        let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("state.vscdb")
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);", nil, nil, nil), SQLITE_OK)
+
+        let tokenUTF16 = try XCTUnwrap("\"eyJ.test.jwt\"".data(using: .utf16LittleEndian))
+        let insertSQL = "INSERT INTO ItemTable (key, value) VALUES (?, ?);"
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, "cursorAuth/accessToken", -1, transient)
+        _ = tokenUTF16.withUnsafeBytes { bytes in
+            sqlite3_bind_blob(stmt, 2, bytes.baseAddress, Int32(tokenUTF16.count), transient)
+        }
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+        sqlite3_reset(stmt)
+        sqlite3_bind_text(stmt, 1, "cursorAuth/stripeMembershipType", -1, transient)
+        sqlite3_bind_text(stmt, 2, "free", -1, transient)
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+
+        let values = try GrokQuotaClient.readItemTableValues(
+            at: dbURL,
+            keys: ["cursorAuth/accessToken", "cursorAuth/stripeMembershipType"]
+        )
+        XCTAssertEqual(values["cursorAuth/accessToken"], "eyJ.test.jwt")
+        XCTAssertEqual(values["cursorAuth/stripeMembershipType"], "free")
+    }
+
+    func testGrokQuotaParsesLegacySplitSinglePoolAndFreePlans() throws {
+        let split = try GrokQuotaClient.parseUsage(
+            planInfoData: Data(#"{"isMerged":false}"#.utf8),
+            periodData: Data(#"{"billingCycleEnd":1800000000000,"planUsage":{"autoPercentUsed":12.5,"apiPercentUsed":40}}"#.utf8),
+            dbMembershipType: "ultra"
+        )
+        XCTAssertEqual(split.cursorAutoComposer?.remaining ?? -1, 87.5, accuracy: 0.001)
+        XCTAssertEqual(split.cursorAPI?.remaining ?? -1, 60, accuracy: 0.001)
+        XCTAssertNil(split.sevenDay)
+
+        let singlePool = try GrokQuotaClient.parseUsage(
+            planInfoData: nil,
+            periodData: Data(#"{"billingCycleEnd":1800000000000,"planUsage":{"autoPercentUsed":15}}"#.utf8),
+            dbMembershipType: "express"
+        )
+        XCTAssertEqual(singlePool.cursorAutoComposer?.remaining ?? -1, 85, accuracy: 0.001)
+        XCTAssertNil(singlePool.cursorAPI)
+
+        let free = try GrokQuotaClient.parseUsage(
+            planInfoData: Data(#"{"isMerged":false}"#.utf8),
+            periodData: Data(#"{"billingCycleEnd":1800000000000,"planUsage":{"autoPercentUsed":5,"apiPercentUsed":0,"totalPercentUsed":2.5}}"#.utf8),
+            dbMembershipType: "free"
+        )
+        XCTAssertNil(free.cursorAutoComposer)
+        XCTAssertEqual(free.monthly?.remaining ?? -1, 97.5, accuracy: 0.001)
+        XCTAssertEqual(free.subscriptionTier, "free")
+
+        let legacyWithSeparateBot = try GrokQuotaClient.parseUsage(
+            planInfoData: Data(#"{"isMerged":false}"#.utf8),
+            periodData: Data(#"{"billingCycleEnd":1800000000000,"planUsage":{"autoPercentUsed":10,"apiPercentUsed":20}}"#.utf8),
+            sandData: Data(#"{"usagePercent":35,"hasNonZeroIncludedLimit":true,"isUnified":false,"nextResetTimestampUtc":"2026-12-31T00:00:00Z"}"#.utf8),
+            dbMembershipType: "pro"
+        )
+        XCTAssertEqual(legacyWithSeparateBot.grokBot?.remaining ?? -1, 65, accuracy: 0.001)
+        XCTAssertNotNil(legacyWithSeparateBot.grokBot?.resetsAt)
+    }
+
+    func testGrokBotSecretsFallbackAndSandUnifiedUsage() async throws {
+        let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let botPassword = Data("mock-bot-secret".utf8)
+        let botKey = try XCTUnwrap(GrokSafeStorage.deriveKey(from: botPassword))
+        let botJWT = "bot.header.payload.signature"
+        let encryptedBotPayload = try encryptRawV10Base64(botJWT, key: botKey)
+
+        let secretsURL = dir.appendingPathComponent("sand-secrets.json")
+        let accountsJSON = try String(
+            data: JSONSerialization.data(withJSONObject: [
+                "active": "acct-1",
+                "accounts": ["acct-1": ["cursor-access-token": encryptedBotPayload]]
+            ]),
+            encoding: .utf8
+        )!
+        try JSONSerialization.data(withJSONObject: ["version": 1, "cursor-accounts": accountsJSON]).write(to: secretsURL)
+
+        let candidate = try XCTUnwrap(GrokQuotaClient.readBotAuthCandidate(at: secretsURL))
+        XCTAssertEqual(candidate.source, .grokBot)
+
+        let botStorage = GrokSafeStorage(service: "Grok Bot Safe Storage", accounts: ["Grok Bot Key"]) { account, _ in
+            account == "Grok Bot Key" ? .found(botPassword) : .missing
+        }
+
+        let client = GrokQuotaClient(
+            botStorage: botStorage,
+            readCandidates: {
+                [
+                    .init(source: .grokBuild, rawAccessToken: "stale.build.jwt", membershipType: nil),
+                    candidate
+                ]
+            },
+            load: { request in
+                let url = try XCTUnwrap(request.url)
+                if request.value(forHTTPHeaderField: "Authorization") == "Bearer stale.build.jwt" {
+                    return (Data(), try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)))
+                }
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(botJWT)")
+                let body: Data
+                switch url.lastPathComponent {
+                case "GetPlanInfo":
+                    body = Data(#"{"isMerged":false}"#.utf8)
+                case "GetCurrentPeriodUsage":
+                    body = Data(#"{}"#.utf8)
+                case "GetSandUsageStatus":
+                    body = Data(#"{"usagePercent":14,"isUnified":true,"grokPlanLabel":"Premium","nextResetTimestampUtc":"2026-12-31T00:00:00Z","prepaidAvailableCents":"850"}"#.utf8)
+                default:
+                    body = Data("{}".utf8)
+                }
+                return (body, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+            }
+        )
+
+        let usage = try await client.fetch(manual: false)
+        XCTAssertEqual(usage.sevenDay?.remaining ?? -1, 86, accuracy: 0.001)
+        XCTAssertEqual(usage.subscriptionTier, "Premium")
+        XCTAssertEqual(usage.grokPrepaidUSD ?? -1, 8.50, accuracy: 0.001)
+    }
+
+    private func encryptSafeStorageToken(_ plaintext: String, key: Data) throws -> String {
+        "cursor-safe-storage:v1:" + (try encryptRawV10Base64(plaintext, key: key))
+    }
+
+    private func encryptRawV10Base64(_ plaintext: String, key: Data) throws -> String {
+        let input = Data(plaintext.utf8)
+        let iv = [UInt8](repeating: 0x20, count: kCCBlockSizeAES128)
+        let capacity = input.count + kCCBlockSizeAES128
+        var output = Data(count: capacity)
+        var written = 0
+        let status = output.withUnsafeMutableBytes { destination in
+            key.withUnsafeBytes { keyBytes in
+                input.withUnsafeBytes { source in
+                    CCCrypt(
+                        CCOperation(kCCEncrypt),
+                        CCAlgorithm(kCCAlgorithmAES),
+                        CCOptions(kCCOptionPKCS7Padding),
+                        keyBytes.baseAddress,
+                        key.count,
+                        iv,
+                        source.baseAddress,
+                        input.count,
+                        destination.baseAddress,
+                        capacity,
+                        &written
+                    )
+                }
+            }
+        }
+        XCTAssertEqual(status, CCCryptorStatus(kCCSuccess))
+        let payload = Data("v10".utf8) + output.prefix(written)
+        return payload.base64EncodedString()
     }
 
 }

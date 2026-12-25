@@ -154,30 +154,69 @@ struct MenuBarView: View {
 
 }
 
-private struct CursorQuotaList: View {
+private struct GrokQuotaList: View {
     let usage: ProviderUsage
+    let tint: Color
     let gradient: [Color]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let window = usage.cursorAutoComposer {
+            if usage.cursorAutoComposer != nil || usage.cursorAPI != nil {
+                if let window = usage.cursorAutoComposer {
+                    QuotaMetric(
+                        title: "Grok + Composer",
+                        window: window,
+                        tint: tint,
+                        gradient: gradient
+                    )
+                }
+                if let window = usage.displayableCursorAPIWindow {
+                    QuotaMetric(
+                        title: "其他模型 API",
+                        window: window,
+                        tint: tint,
+                        gradient: gradient
+                    )
+                }
+            } else {
+                if let weekly = usage.sevenDay {
+                    QuotaMetric(
+                        title: "一周额度",
+                        window: weekly,
+                        tint: tint,
+                        gradient: gradient
+                    )
+                }
+                if let monthly = usage.monthly {
+                    QuotaMetric(
+                        title: "包含额度",
+                        window: monthly,
+                        tint: tint,
+                        gradient: gradient
+                    )
+                }
+            }
+            if let bot = usage.grokBot {
                 QuotaMetric(
-                    title: "Auto + Composer 额度",
-                    window: window,
-                    tint: gradient.last ?? .indigo,
+                    title: "Grok Bot",
+                    window: bot,
+                    tint: tint,
                     gradient: gradient
                 )
             }
-            if let window = usage.displayableCursorAPIWindow {
-                QuotaMetric(
-                    title: "API 额度",
-                    window: window,
-                    tint: gradient.last ?? .indigo,
-                    gradient: gradient
-                )
+            if let prepaid = usage.grokPrepaidUSD, prepaid > 0 {
+                HStack {
+                    Text("预付余额")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(String(format: "$%.2f", prepaid))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             }
             if usage.subscriptionTier?.localizedCaseInsensitiveContains("free") == true {
-                Text("Cursor Free 账户额度仅供参考，有可能剩余额度但仍然无法使用，请以 App 内显示为准或升级 Pro 套餐")
+                Text("Grok Free 账户额度仅供参考，有可能剩余额度但仍然无法使用，请以 App 内显示为准或升级付费方案")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -200,10 +239,11 @@ struct QuotaCard: View {
                 if let onOpen {
                     Button(action: onOpen) {
                         ZStack {
-                            AgentIcon(provider: status.provider, size: 38)
-                                // Alter only the image pixels. No overlay is used,
-                                // so the hover treatment cannot extend past the icon.
-                                .colorMultiply(isAgentIconHovered ? Color(white: 0.5) : .white)
+                            AgentIcon(
+                                provider: status.provider,
+                                size: 38,
+                                dimmed: isAgentIconHovered
+                            )
                             Image(systemName: "arrow.up.right.circle.fill")
                                 .font(.system(size: 21, weight: .semibold))
                                 .symbolRenderingMode(.hierarchical)
@@ -233,7 +273,7 @@ struct QuotaCard: View {
 
             if let usage = status.usage {
                 if status.provider == .cursor {
-                    CursorQuotaList(usage: usage, gradient: tintGradient)
+                    GrokQuotaList(usage: usage, tint: tint, gradient: tintGradient)
                 } else if status.provider == .googleAntigravity {
                     AntigravityCompactQuotaList(groups: usage.groups)
                     if let credits = usage.displayableAICredits {
@@ -437,23 +477,77 @@ private struct AntigravityQuotaGroupView: View {
     }
 }
 
+@MainActor
+enum AgentIconRenderer {
+    private struct CacheKey: Hashable {
+        let resource: String
+        let pixelSize: Int
+        let dimmed: Bool
+    }
+
+    private static var cache: [CacheKey: CGImage] = [:]
+
+    static func cgImage(for provider: ProviderKind, size: CGFloat, scale: CGFloat, dimmed: Bool = false) -> CGImage? {
+        let pixelSize = max(1, Int((size * max(1, scale)).rounded()))
+        let key = CacheKey(resource: provider.iconResource, pixelSize: pixelSize, dimmed: dimmed)
+        if let cached = cache[key] { return cached }
+        guard let url = Bundle.main.url(forResource: provider.iconResource, withExtension: "png", subdirectory: "AgentIcons") ??
+            Bundle.main.url(forResource: provider.iconResource, withExtension: "png"),
+              let rendered = render(url: url, pixelSize: pixelSize, dimmed: dimmed) else {
+            return nil
+        }
+        cache[key] = rendered
+        return rendered
+    }
+
+    static func render(url: URL, pixelSize: Int, dimmed: Bool = false) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let sourceImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let context = CGContext(
+                  data: nil,
+                  width: pixelSize,
+                  height: pixelSize,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: sourceImage.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        context.interpolationQuality = .high
+        let bounds = CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize)
+        context.draw(sourceImage, in: bounds)
+        if dimmed {
+            // Tint strictly inside the icon's own alpha so hover darkening never extends past the squircle.
+            context.setBlendMode(.sourceAtop)
+            context.setFillColor(CGColor(gray: 0, alpha: 0.45))
+            context.fill(bounds)
+        }
+        return context.makeImage()
+    }
+}
+
 private struct AgentIcon: View {
     let provider: ProviderKind
     let size: CGFloat
+    var dimmed = false
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
+        let scale = max(1, displayScale)
         Group {
-            if let url = Bundle.main.url(forResource: provider.iconResource, withExtension: "png", subdirectory: "AgentIcons") ??
-                Bundle.main.url(forResource: provider.iconResource, withExtension: "png"),
-               let image = NSImage(contentsOf: url) {
-                Image(nsImage: image).resizable().scaledToFit()
+            if let cgImage = AgentIconRenderer.cgImage(for: provider, size: size, scale: scale, dimmed: dimmed) {
+                Image(decorative: cgImage, scale: scale)
+                    .interpolation(.high)
+                    .antialiased(true)
             } else {
-                Image(systemName: "cpu").resizable().scaledToFit().padding(8)
+                Image(systemName: "cpu")
+                    .resizable()
+                    .scaledToFit()
+                    .padding(8)
+                    .frame(width: size, height: size)
             }
         }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.23, style: .continuous))
-        .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
     }
 }
 

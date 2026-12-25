@@ -246,9 +246,10 @@ final class AppModel: ObservableObject {
         if usage.provider == .googleAntigravity, isUsingAPI(usage) {
             return 1
         }
-        if usage.provider == .cursor {
+        if usage.provider == .cursor, usage.cursorAutoComposer != nil || usage.cursorAPI != nil {
             let cursorWindow = UserDefaults.standard.string(forKey: Self.cursorMeterKey) == "api"
-                ? usage.cursorAPI : usage.cursorAutoComposer
+                ? (usage.cursorAPI ?? usage.cursorAutoComposer)
+                : (usage.cursorAutoComposer ?? usage.cursorAPI)
             return max(0, min(1, (cursorWindow?.remaining ?? 0) / 100))
         }
         let window: QuotaWindow?
@@ -283,7 +284,7 @@ final class AppModel: ObservableObject {
     }
 
     private func isUsingAPI(_ usage: ProviderUsage) -> Bool {
-        if usage.provider == .cursor {
+        if usage.provider == .cursor, usage.cursorAutoComposer != nil || usage.cursorAPI != nil {
             return UserDefaults.standard.string(forKey: Self.cursorMeterKey) == "api"
         }
         if usage.provider == .googleAntigravity {
@@ -410,7 +411,14 @@ final class AppModel: ObservableObject {
         let paths: [String]
         switch provider {
         case .chatGPT: paths = ["/Applications/ChatGPT.app"]
-        case .cursor: paths = ["/Applications/Cursor.app"]
+        case .cursor:
+            if let url = provider.desktopBundleIdentifiers.compactMap({
+                NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)
+            }).first {
+                NSWorkspace.shared.open(url)
+                return
+            }
+            paths = ["/Applications/Grok Build.app", "/Applications/Cursor.app", "/Applications/Grok Bot.app"]
         case .googleAntigravity:
             paths = ["/Applications/Gemini.app", "/Applications/Antigravity.app", "/Applications/Antigravity IDE.app"]
             if let url = provider.desktopBundleIdentifiers.compactMap({
@@ -580,8 +588,9 @@ final class AppModel: ObservableObject {
                 collect(label: status.provider.title, period: "一周额度", previous: previousUsage?.sevenDay, current: usage.sevenDay)
                 collect(label: status.provider.title, period: "账单周期", previous: previousUsage?.monthly, current: usage.monthly)
                 collect(label: status.provider.title, period: "API 额度", previous: previousUsage?.api, current: usage.api)
-                collect(label: "Auto + Composer", period: "账单周期", previous: previousUsage?.cursorAutoComposer, current: usage.cursorAutoComposer)
-                collect(label: "API", period: "账单周期", previous: previousUsage?.cursorAPI, current: usage.cursorAPI)
+                collect(label: "Grok + Composer", period: "账单周期", previous: previousUsage?.cursorAutoComposer, current: usage.cursorAutoComposer)
+                collect(label: "其他模型 API", period: "账单周期", previous: previousUsage?.cursorAPI, current: usage.cursorAPI)
+                collect(label: "Grok Bot", period: "一周额度", previous: previousUsage?.grokBot, current: usage.grokBot)
             } else {
                 for group in usage.groups {
                     let old = previousUsage?.groups.first(where: { $0.name == group.name })
