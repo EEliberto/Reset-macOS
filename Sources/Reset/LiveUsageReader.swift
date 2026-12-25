@@ -1,5 +1,7 @@
 import Foundation
 import CryptoKit
+import LocalAuthentication
+import Security
 
 enum UsageReadError: LocalizedError {
     case notLoggedIn(String)
@@ -18,13 +20,15 @@ enum UsageReadError: LocalizedError {
 
 struct LiveUsageReader: Sendable {
     private let gemini = AntigravityQuotaClient()
+    private let claude = ClaudeQuotaReader()
 
     func read(for provider: ProviderKind, manual: Bool = false) async throws -> ProviderUsage {
         switch provider {
         case .chatGPT:
             return try await readChatGPT()
         case .claudeCode:
-            return try await readClaudeCode()
+            let credential = try readClaudeCredential(manual: manual)
+            return try await claude.fetch(credential.claudeAIOAuth)
         case .cursor:
             return try await readCursor()
         case .googleAntigravity:
@@ -148,26 +152,6 @@ struct LiveUsageReader: Sendable {
         return value
     }
 
-    private func readClaudeCode() async throws -> ProviderUsage {
-        let credential = try readClaudeCredential()
-        try Self.validateClaudeSubscription(credential.claudeAIOAuth.subscriptionType)
-        guard !credential.claudeAIOAuth.accessToken.isEmpty else {
-            throw UsageReadError.notLoggedIn("Claude 登录信息不完整，请重新登录 Claude Code")
-        }
-
-        var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
-        request.timeoutInterval = 12
-        request.setValue("Bearer \(credential.claudeAIOAuth.accessToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Reset/0.1", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        try validate(response, provider: .claudeCode)
-        var usage = try parseClaude(data)
-        usage.subscriptionTier = credential.claudeAIOAuth.subscriptionType
-        return usage
-    }
-
     // Missing credentials or a 403 are not evidence that an account is on Free.
     // Only an explicit plan value can produce the subscription-required state.
     static func validateClaudeSubscription(_ subscriptionType: String?) throws {
@@ -176,34 +160,26 @@ struct LiveUsageReader: Sendable {
         }
     }
 
-    private func readClaudeCredential() throws -> ClaudeCredential {
-        if let fromKeychain = try? readClaudeCredentialFromKeychain() {
-            return fromKeychain
-        }
-        let fileURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".claude/.credentials.json")
-        guard let data = try? Data(contentsOf: fileURL) else {
-            throw UsageReadError.notLoggedIn("未找到 Claude 额度查询登录信息。此功能需支持额度查询的订阅；已订阅请先在 Claude Code 中登录。")
-        }
-        do {
-            return try JSONDecoder().decode(ClaudeCredential.self, from: data)
-        } catch {
-            throw UsageReadError.invalidResponse("Claude 登录凭据格式异常")
-        }
-    }
-
-    private func readClaudeCredentialFromKeychain() throws -> ClaudeCredential {
-        let pipe = Pipe()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-        try process.run()
-        let credentialData = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw UsageReadError.notLoggedIn("未找到 Claude 额度查询登录信息。此功能需支持额度查询的订阅；已订阅请先在 Claude Code 中登录。")
+    private func readClaudeCredential(manual: Bool) throws -> ClaudeCredential {
+        let context = LAContext()
+        context.interactionNotAllowed = !manual
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword, kSecAttrService: "Claude Code-credentials",
+            kSecReturnData: true, kSecMatchLimit: kSecMatchLimitOne, kSecUseAuthenticationContext: context
+        ]
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &value)
+        let credentialData: Data
+        if status == errSecSuccess, let data = value as? Data {
+            credentialData = data
+        } else if status == errSecItemNotFound {
+            let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/.credentials.json")
+            guard let data = try? Data(contentsOf: file) else {
+                throw UsageReadError.notLoggedIn("请先在 Claude Code 中登录")
+            }
+            credentialData = data
+        } else {
+            throw UsageReadError.unavailable("无法读取 Claude 登录信息，请手动刷新并允许访问钥匙串")
         }
         do {
             return try JSONDecoder().decode(ClaudeCredential.self, from: credentialData)
@@ -246,7 +222,7 @@ struct LiveUsageReader: Sendable {
         guard fiveHour != nil || sevenDay != nil || monthly != nil else {
             throw UsageReadError.invalidResponse("ChatGPT 额度窗口解析失败")
         }
-        let api = parseAPIWindow(in: root) ?? unavailableChatGPTCredits(in: root)
+        let api = Self.parseAPIWindow(in: root) ?? unavailableChatGPTCredits(in: root)
         return ProviderUsage(
             provider: .chatGPT,
             fiveHour: fiveHour,
@@ -258,18 +234,24 @@ struct LiveUsageReader: Sendable {
         )
     }
 
-    private func parseClaude(_ data: Data) throws -> ProviderUsage {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let five = parseClaudeWindow(root["five_hour"], seconds: 5 * 3600) else {
-            throw UsageReadError.invalidResponse("Claude 额度响应缺少 five_hour")
+    static func parseClaude(_ data: Data) throws -> ProviderUsage {
+        guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw UsageReadError.invalidResponse("Claude 额度响应无效")
         }
+        let five = parseClaudeWindow(root["five_hour"], seconds: 5 * 3600)
         let seven = parseClaudeWindow(root["seven_day"], seconds: 7 * 86400)
-        let api = parseClaudeWindow(root["extra_usage"], seconds: 30 * 86400)
-            ?? parseAPIWindow(in: root)
+            ?? parseClaudeWindow(root["seven_day_oauth_apps"], seconds: 7 * 86400)
+        guard five != nil || seven != nil else {
+            throw UsageReadError.unavailable("Claude 未返回可用额度")
+        }
+        if let extra = root["extra_usage"] as? [String: Any], extra["is_enabled"] as? Bool == false {
+            root.removeValue(forKey: "extra_usage")
+        }
+        let api = parseAPIWindow(in: root)
         return ProviderUsage(provider: .claudeCode, fiveHour: five, sevenDay: seven, monthly: nil, capturedAt: Date(), api: api)
     }
 
-    private func parseFlexibleDate(_ value: String?) -> Date? {
+    private static func parseFlexibleDate(_ value: String?) -> Date? {
         guard let value, !value.isEmpty else { return nil }
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -287,21 +269,23 @@ struct LiveUsageReader: Sendable {
         guard let utilization = value["used_percent"] as? NSNumber,
               let seconds = value["limit_window_seconds"] as? NSNumber else { return nil }
         let reset = (value["reset_at"] as? NSNumber).flatMap { Date(timeIntervalSince1970: $0.doubleValue) }
-            ?? parseFlexibleDate(value["reset_at"] as? String)
-            ?? parseFlexibleDate(value["resets_at"] as? String)
+            ?? Self.parseFlexibleDate(value["reset_at"] as? String)
+            ?? Self.parseFlexibleDate(value["resets_at"] as? String)
         return QuotaWindow(utilization: utilization.doubleValue, resetsAt: reset, windowSeconds: seconds.intValue)
     }
 
-    private func parseClaudeWindow(_ value: Any?, seconds: Int) -> QuotaWindow? {
+    private static func parseClaudeWindow(_ value: Any?, seconds: Int) -> QuotaWindow? {
         guard let node = value as? [String: Any],
-              let utilization = node["utilization"] as? NSNumber else { return nil }
-        let reset = parseFlexibleDate(node["resets_at"] as? String)
-            ?? parseFlexibleDate(node["reset_at"] as? String)
-            ?? (node["resets_at"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+              let utilization = node["utilization"] as? NSNumber,
+              CFGetTypeID(utilization) != CFBooleanGetTypeID(),
+              utilization.doubleValue >= 0 else { return nil }
+        let reset = ["resets_at", "reset_at"].lazy.compactMap { key in
+            parseFlexibleDate(node[key] as? String ?? (node[key] as? NSNumber)?.stringValue)
+        }.first
         return QuotaWindow(utilization: utilization.doubleValue, resetsAt: reset, windowSeconds: seconds)
     }
 
-    private func parseAPIWindow(in root: [String: Any]) -> QuotaWindow? {
+    private static func parseAPIWindow(in root: [String: Any]) -> QuotaWindow? {
         let keys = ["extra_usage", "api_usage", "credits", "spend_control"]
         for key in keys {
             guard let node = root[key] as? [String: Any] else { continue }
@@ -310,6 +294,7 @@ struct LiveUsageReader: Sendable {
                 ?? (node["percent_used"] as? NSNumber)?.doubleValue
                 ?? ratio(node, used: "used", limit: "limit")
                 ?? ratio(node, used: "current_usage", limit: "monthly_limit")
+                ?? ratio(node, used: "used_credits", limit: "monthly_limit")
                 ?? ratio(node, used: "used_amount", limit: "limit_amount")
             guard let utilization, utilization.isFinite else { continue }
             let reset = parseFlexibleDate(node["resets_at"] as? String)
@@ -324,7 +309,7 @@ struct LiveUsageReader: Sendable {
         return nil
     }
 
-    private func ratio(_ node: [String: Any], used: String, limit: String) -> Double? {
+    private static func ratio(_ node: [String: Any], used: String, limit: String) -> Double? {
         guard let used = node[used] as? NSNumber,
               let limit = node[limit] as? NSNumber,
               limit.doubleValue > 0 else { return nil }
@@ -412,12 +397,94 @@ private struct CodexAuth: Decodable {
     }
 }
 
-private struct ClaudeCredential: Decodable {
+/// Only the last measurement lives in memory. Never reuse it across sign-ins.
+actor ClaudeQuotaReader {
+    private var identity: SHA256.Digest?
+    private var latest: ProviderUsage?
+    private var retryAt: Date?
+    private var running = false
+
+    func fetch(
+        _ login: ClaudeCredential.OAuth, now: Date = Date(),
+        load: @Sendable (URLRequest) async throws -> (Data, URLResponse) = {
+            try await URLSession.shared.data(for: $0)
+        }
+    ) async throws -> ProviderUsage {
+        try Task.checkCancellation()
+        guard !running else { throw UsageReadError.unavailable("Claude 额度查询中") }
+        running = true
+        defer { running = false }
+        let key = SHA256.hash(data: Data(login.accessToken.utf8))
+        if identity != key {
+            identity = key
+            latest = nil
+            retryAt = nil
+        }
+        try LiveUsageReader.validateClaudeSubscription(login.subscriptionType)
+        guard !login.accessToken.isEmpty else { throw UsageReadError.notLoggedIn("请先在 Claude Code 中登录") }
+        if let expires = login.expiresAt,
+           (expires > 10_000_000_000 ? expires / 1000 : expires) <= now.timeIntervalSince1970 {
+            latest = nil
+            throw UsageReadError.unauthorized("请在 Claude Code 中重新登录")
+        }
+        if let scopes = login.scopes, !scopes.contains("user:profile") {
+            throw UsageReadError.unavailable("当前登录没有额度查询权限，请在 Claude Code 中重新登录")
+        }
+        let limited = UsageReadError.unavailable("Claude 查询过于频繁，请稍后重试")
+        if let retryAt, retryAt > now {
+            if let cached = latest?.cachedSnapshot(now: now) { return cached }
+            throw limited
+        }
+        var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
+        request.timeoutInterval = 12
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("Bearer \(login.accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Reset/0.1", forHTTPHeaderField: "User-Agent")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await load(request)
+        } catch {
+            try Task.checkCancellation()
+            if let cached = latest?.cachedSnapshot(now: now) { return cached }
+            throw error
+        }
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else { throw UsageReadError.invalidResponse("Claude 响应无效") }
+        switch http.statusCode {
+        case 200..<300:
+            var usage = try LiveUsageReader.parseClaude(data)
+            usage.capturedAt = now
+            usage.subscriptionTier = login.subscriptionType
+            latest = usage
+            return usage
+        case 401, 403:
+            latest = nil
+            if http.statusCode == 403 { throw UsageReadError.unavailable("当前账号没有 Claude 额度查询权限") }
+            throw UsageReadError.unauthorized("请在 Claude Code 中重新登录")
+        case 429, 500..<600:
+            let throttled = http.statusCode == 429
+            if throttled {
+                let seconds = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 300
+                retryAt = now.addingTimeInterval(max(1, seconds))
+            }
+            if let cached = latest?.cachedSnapshot(now: now) { return cached }
+            throw throttled ? limited : UsageReadError.unavailable("Claude 服务暂不可用")
+        default:
+            throw UsageReadError.unavailable("Claude 额度接口 HTTP \(http.statusCode)")
+        }
+    }
+}
+
+struct ClaudeCredential: Decodable, Sendable {
     let claudeAIOAuth: OAuth
     enum CodingKeys: String, CodingKey { case claudeAIOAuth = "claudeAiOauth" }
-    struct OAuth: Decodable {
+    struct OAuth: Decodable, Sendable {
         let accessToken: String
         let subscriptionType: String?
-        enum CodingKeys: String, CodingKey { case accessToken, subscriptionType }
+        var scopes: [String]? = nil
+        var expiresAt: Double? = nil
     }
 }

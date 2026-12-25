@@ -17,7 +17,7 @@ struct AntigravityQuotaClient: Sendable {
     init(
         cacheURL: URL = URL.applicationSupportDirectory.appendingPathComponent("Reset!/antigravity-quota.json"),
         discover: @escaping @Sendable () async throws -> [Connection] = Self.discoverConnections,
-        standalone: @escaping @Sendable () async throws -> ProviderUsage = GeminiUsageCommand.fetch,
+        standalone: @escaping @Sendable () async throws -> ProviderUsage = Self.fetchStandalone,
         load: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = {
             try await LocalAntigravitySession.shared.data(for: $0)
         }
@@ -26,6 +26,25 @@ struct AntigravityQuotaClient: Sendable {
         self.discover = discover
         self.standalone = GeminiStandaloneReader(read: standalone)
         self.load = load
+    }
+
+    static func fetchStandalone(
+        cli: @Sendable () async throws -> ProviderUsage,
+        antigravity: @Sendable () async throws -> ProviderUsage
+    ) async throws -> ProviderUsage {
+        do {
+            return try await cli()
+        } catch let cliError {
+            try Task.checkCancellation()
+            do { return try await antigravity() }
+            catch AntigravityBackgroundService.Failure.notInstalled { throw cliError }
+        }
+    }
+
+    private static func fetchStandalone() async throws -> ProviderUsage {
+        try await fetchStandalone(cli: GeminiUsageCommand.fetch) {
+            try await AntigravityBackgroundService.fetch()
+        }
     }
 
     func fetch(manual: Bool = false) async throws -> ProviderUsage {
@@ -54,13 +73,8 @@ struct AntigravityQuotaClient: Sendable {
         for connection in connections {
             try Task.checkCancellation()
             do {
-                let summary = try await request(
-                    connection: connection,
-                    path: "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-                    body: Data(#"{"forceRefresh":false}"#.utf8)
-                )
-                var usage = try Self.parseQuotaSummary(summary)
-                if let status = try? await request(
+                var usage = try await Self.summary(connection, forceRefresh: false, load: load)
+                if let status = try? await Self.request(
                     connection: connection,
                     path: "exa.language_server_pb.LanguageServerService/GetUserStatus",
                     body: try JSONSerialization.data(withJSONObject: [
@@ -70,7 +84,7 @@ struct AntigravityQuotaClient: Sendable {
                             "ideVersion": "unknown",
                             "locale": "en",
                         ],
-                    ])
+                    ]), load: load
                 ) {
                     usage.aiCredits = Self.parseCredits(status)
                 }
@@ -132,7 +146,7 @@ struct AntigravityQuotaClient: Sendable {
         return results
     }
 
-    private static func hubConnection(pid: Int32, port: Int) -> Connection? {
+    static func hubConnection(pid: Int32, port: Int) -> Connection? {
         let metadata = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity/daemon/hub_\(port).json")
         guard let data = try? Data(contentsOf: metadata),
@@ -176,10 +190,26 @@ struct AntigravityQuotaClient: Sendable {
         return token
     }
 
-    private func request(connection: Connection, path: String, body: Data) async throws -> Data {
+    static func summary(
+        _ connection: Connection, forceRefresh: Bool,
+        load: @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    ) async throws -> ProviderUsage {
+        let data = try await request(
+            connection: connection,
+            path: "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
+            body: try JSONEncoder().encode(["forceRefresh": forceRefresh]), load: load,
+            timeout: forceRefresh ? 15 : 6
+        )
+        return try parseQuotaSummary(data)
+    }
+
+    private static func request(
+        connection: Connection, path: String, body: Data,
+        load: @Sendable (URLRequest) async throws -> (Data, URLResponse), timeout: TimeInterval = 6
+    ) async throws -> Data {
         var request = URLRequest(url: URL(string: "\(connection.scheme)://127.0.0.1:\(connection.port)/\(path)")!)
         request.httpMethod = "POST"
-        request.timeoutInterval = 6
+        request.timeoutInterval = timeout
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
@@ -271,7 +301,7 @@ struct AntigravityQuotaClient: Sendable {
         return nil
     }
 
-    private static func listeningPorts(pid: Int32) -> [Int] {
+    static func listeningPorts(pid: Int32) -> [Int] {
         guard let output = command(
             "/usr/sbin/lsof",
             ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(pid), "-Fn"]
@@ -402,15 +432,22 @@ enum GeminiUsageCommand {
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy").path
         ]
         var checked = Set<String>()
+        var lastError: Error?
         for path in paths.compactMap({ $0 }) where FileManager.default.isExecutableFile(atPath: path) {
             try Task.checkCancellation()
             let binary = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
             guard checked.insert(binary).inserted,
                   let version = try? await run(binary, arguments: ["--version"], timeout: 3),
                   supportsUsage(String(decoding: version, as: UTF8.self)) else { continue }
-            let data = try await run(binary, arguments: ["--log-file", "/dev/null", "usage", "--json"], timeout: 16)
-            return try AntigravityQuotaClient.parseStandaloneQuota(data)
+            do {
+                let data = try await run(binary, arguments: ["--log-file", "/dev/null", "usage", "--json"], timeout: 16)
+                return try AntigravityQuotaClient.parseStandaloneQuota(data)
+            } catch {
+                try Task.checkCancellation()
+                lastError = error
+            }
         }
+        if let lastError { throw lastError }
         throw UsageReadError.unavailable("请更新 Gemini 或安装 agy 1.5.22 及以上版本")
     }
 
@@ -424,7 +461,7 @@ enum GeminiUsageCommand {
 
     // Fail closed if the OS cannot apply these restrictions. agy accesses its
     // own Keychain item via security. It cannot execute open, a shell, or a browser.
-    private static let profile = """
+    static let profile = """
     (version 1)
     (allow default)
     (deny process-exec (require-not (require-any
@@ -443,14 +480,7 @@ enum GeminiUsageCommand {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/timeout")
         process.arguments = ["-k", "1", String(timeout), "/usr/bin/sandbox-exec",
                              "-D", "AGY=\(binary)", "-p", profile, binary] + arguments
-        let inherited = ProcessInfo.processInfo.environment.filter { key, _ in
-            ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
-             "http_proxy", "https_proxy", "no_proxy"].contains(key)
-        }
-        process.environment = inherited.merging([
-            "AGY_CLI_DISABLE_AUTO_UPDATE": "true", "BROWSER": "/usr/bin/false",
-            "NO_BROWSER": "1", "CI": "1", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"
-        ]) { _, override in override }
+        process.environment = environment
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = output
@@ -483,6 +513,16 @@ enum GeminiUsageCommand {
             throw failure
         }
         return data
+    }
+
+    static var environment: [String: String] {
+        ProcessInfo.processInfo.environment.filter { key, _ in
+            ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+             "http_proxy", "https_proxy", "no_proxy"].contains(key)
+        }.merging([
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true", "BROWSER": "/usr/bin/false",
+            "NO_BROWSER": "1", "CI": "1", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"
+        ]) { _, override in override }
     }
 }
 

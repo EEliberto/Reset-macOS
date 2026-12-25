@@ -114,6 +114,89 @@ final class ResetTests: XCTestCase {
         XCTAssertEqual(AgentState.needsSubscription.title, "需订阅")
     }
 
+    func testClaudeWeeklyOnlyAndExtraUsage() throws {
+        let partial = Data(#"{"five_hour":null,"seven_day":{"utilization":43,"resets_at":"2026-12-31T00:00:00Z"},"extra_usage":{"is_enabled":false,"utilization":0}}"#.utf8)
+        let week = try LiveUsageReader.parseClaude(partial)
+        XCTAssertNil(week.fiveHour)
+        XCTAssertEqual(week.sevenDay?.remaining, 57)
+        XCTAssertNotNil(week.sevenDay?.resetsAt)
+        XCTAssertNil(week.api)
+        let fallback = Data(#"{"five_hour":{"utilization":false},"seven_day_oauth_apps":{"utilization":0,"resets_at":1800000000000},"extra_usage":{"is_enabled":true,"used_credits":20,"monthly_limit":80}}"#.utf8)
+        let result = try LiveUsageReader.parseClaude(fallback)
+        XCTAssertNil(result.fiveHour)
+        XCTAssertEqual(result.sevenDay?.remaining, 100)
+        XCTAssertEqual(result.sevenDay?.resetsAt?.timeIntervalSince1970, 1_800_000_000)
+        XCTAssertEqual(result.api?.remaining, 75)
+        XCTAssertThrowsError(try LiveUsageReader.parseClaude(Data(#"{"five_hour":null,"seven_day":null}"#.utf8)))
+    }
+
+    @MainActor
+    func testClaudeDoesNotPollForFreeExpiredOrMissingPermission() async throws {
+        let reader = ClaudeQuotaReader()
+        let logins: [ClaudeCredential.OAuth] = [
+            .init(accessToken: "test", subscriptionType: "Free"),
+            .init(accessToken: "test", subscriptionType: "max", expiresAt: 1_600_000_000_000),
+            .init(accessToken: "test", subscriptionType: "pro", scopes: ["user:inference"])
+        ]
+        for (index, login) in logins.enumerated() {
+            do {
+                _ = try await reader.fetch(login) { _ in
+                    XCTFail("Must not make a network request")
+                    throw URLError(.badURL)
+                }
+                XCTFail("Expected failure")
+            } catch let error as UsageReadError {
+                switch (index, error) {
+                case (0, .subscriptionRequired), (1, .unauthorized), (2, .unavailable): break
+                default: XCTFail("Incorrect account status")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testClaudeRetryAfterCacheExpiryAndAccountSwitch() async throws {
+        let reader = ClaudeQuotaReader()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let login = ClaudeCredential.OAuth(accessToken: "one", subscriptionType: "pro")
+        let data = Data(#"{"five_hour":{"utilization":15,"resets_at":1800000050},"seven_day":{"utilization":8}}"#.utf8)
+        let live = try await reader.fetch(login, now: now) { request in
+            (data, try XCTUnwrap(HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil, headerFields: nil)))
+        }
+        let offline = try await reader.fetch(login, now: now.addingTimeInterval(1)) { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        XCTAssertEqual(offline.isCached, true)
+        XCTAssertEqual(offline.fiveHour, live.fiveHour)
+        let limited = try await reader.fetch(login, now: now.addingTimeInterval(2)) { request in
+            (Data(), try XCTUnwrap(HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: 429, httpVersion: nil,
+                                                 headerFields: ["Retry-After": "120"])))
+        }
+        XCTAssertEqual(limited.isCached, true)
+        let waiting = try await reader.fetch(login, now: now.addingTimeInterval(90)) { _ in
+            XCTFail("Retry-After ignored")
+            throw URLError(.badURL)
+        }
+        XCTAssertNil(waiting.fiveHour)
+        XCTAssertEqual(waiting.sevenDay, live.sevenDay)
+        XCTAssertEqual(waiting.capturedAt, now)
+        do {
+            _ = try await reader.fetch(login, now: now.addingTimeInterval(123)) { request in
+                (Data(), try XCTUnwrap(HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: 401, httpVersion: nil, headerFields: nil)))
+            }
+            XCTFail("Authentication failure must not return cached usage")
+        } catch UsageReadError.unauthorized {}
+        _ = try await reader.fetch(login, now: now.addingTimeInterval(124)) { request in
+            (data, try XCTUnwrap(HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil, headerFields: nil)))
+        }
+        do {
+            _ = try await reader.fetch(.init(accessToken: "two", subscriptionType: "pro"), now: now.addingTimeInterval(125)) { _ in
+                throw URLError(.notConnectedToInternet)
+            }
+            XCTFail("Do not reuse another account's cache")
+        } catch is URLError {}
+    }
+
     func testReminderQueueTracksEarlierAndLaterOfficialDeadlines() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let old = now.addingTimeInterval(3600)
@@ -422,6 +505,75 @@ final class ResetTests: XCTestCase {
         let cached = try await offline.fetch()
         XCTAssertEqual(cached.isCached, true)
         XCTAssertEqual(cached.groups, live.groups)
+    }
+
+    @MainActor
+    func testAntigravityOnlyForcesRefreshBeforeReturningCachedQuota() async throws {
+        let cache = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let old = ProviderUsage(provider: .googleAntigravity, capturedAt: Date().addingTimeInterval(-60), groups: [
+            QuotaGroup(name: "Gemini", fiveHour: QuotaWindow(utilization: 20, resetsAt: Date().addingTimeInterval(-1), windowSeconds: 18000),
+                       sevenDay: QuotaWindow(utilization: 0, resetsAt: nil, windowSeconds: 604800))
+        ])
+        try JSONEncoder().encode(old).write(to: cache)
+        let reader = AntigravityQuotaClient(cacheURL: cache, discover: { [] }, standalone: {
+            try await AntigravityQuotaClient.fetchStandalone(cli: {
+                throw UsageReadError.unavailable("No CLI")
+            }, antigravity: {
+                let hub = AntigravityQuotaClient.Connection(pid: 1, port: 9876, csrfToken: "test", scheme: "http")
+                return try await AntigravityQuotaClient.summary(hub, forceRefresh: true) { request in
+                    XCTAssertEqual(request.httpBody, Data(#"{"forceRefresh":true}"#.utf8))
+                    let data = Data(#"{"response":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remainingFraction":0.8},{"window":"weekly","remainingFraction":0.5}]}]}}"#.utf8)
+                    let response = HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil, headerFields: nil)
+                    return (data, try XCTUnwrap(response))
+                }
+            })
+        })
+        let usage = try await reader.fetch()
+        XCTAssertNotEqual(usage.isCached, true)
+        XCTAssertEqual(usage.groups.first?.fiveHour?.remaining, 80)
+        XCTAssertEqual(usage.groups.first?.sevenDay?.remaining, 50)
+        XCTAssertEqual(AntigravityQuotaClient.decodeCachedUsage(try Data(contentsOf: cache))?.groups, usage.groups)
+    }
+
+    func testAntigravityDoesNotStartLoginOrExposeTokenInArguments() {
+        let args = AntigravityBackgroundService.arguments(binary: "/test/language_server", version: "2.43.1")
+        XCTAssertTrue(args.contains("--exit_on_stdin_close"))
+        XCTAssertTrue(args.contains("--standalone"))
+        XCTAssertTrue(args.contains(GeminiUsageCommand.profile))
+        XCTAssertFalse(args.contains("--headless"))
+        XCTAssertFalse(args.contains("--csrf_token"))
+        XCTAssertFalse(args.contains("login"))
+    }
+
+    @MainActor
+    func testBackgroundHelperReapedAfterTimeoutAndCancellation() async throws {
+        let stalled = Process()
+        stalled.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        stalled.arguments = ["15"]
+        do {
+            _ = try await AntigravityBackgroundService.withService(stalled) { _ in
+                throw URLError(.timedOut)
+            }
+            XCTFail("Expected timeout")
+        } catch let error as URLError { XCTAssertEqual(error.code, .timedOut) }
+        XCTAssertFalse(stalled.isRunning)
+
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/cat")
+        child.standardOutput = FileHandle.nullDevice
+        let task = Task { @concurrent in
+            try await AntigravityBackgroundService.withService(child) { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+                throw CancellationError()
+            }
+        }
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertFalse(child.isRunning)
+        XCTAssertEqual(child.terminationStatus, 0)
     }
 
     @MainActor

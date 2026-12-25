@@ -18,6 +18,7 @@
 		54BE50FD13765EA7B0E65B0C /* chatgpt.png in Resources */ = {isa = PBXBuildFile; fileRef = 079344D730F4B7A4CC2C197B /* chatgpt.png */; };
 		74CC7DBB0AE53680FB3CE124 /* RetiredIntegrationCleanup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F1DECE246CB2C39B88D7146 /* RetiredIntegrationCleanup.swift */; };
 		8A0F4A36EA37F235D02741EB /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = B333E9656CCD5AFC0C33A580 /* Sparkle */; };
+		F27B169D536A28AFE0CB6001 /* AntigravityBackgroundService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F27B169D536A28AFE0CB6002 /* AntigravityBackgroundService.swift */; };
 		8FF8BE10C17D4A417BE54089 /* AntigravityQuotaClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = C25AC387EE20FC4873DF5E39 /* AntigravityQuotaClient.swift */; };
 		A4C69CBC4C1C671EC2FBEAF4 /* Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64DB05AAAC33AFE67BED3ACC /* Views.swift */; };
 		ADE35138CA6DC7BEFB3A98E5 /* Reset!.icon in Resources */ = {isa = PBXBuildFile; fileRef = 1EF882BF2AD24B7B6649A311 /* Reset!.icon */; };
@@ -48,6 +49,7 @@
 		8F1DECE246CB2C39B88D7146 /* RetiredIntegrationCleanup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RetiredIntegrationCleanup.swift; sourceTree = "<group>"; };
 		94A858BCAC78743CE717C827 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		AF6A1D81DB625DAD89592A9E /* AgentDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentDetector.swift; sourceTree = "<group>"; };
+		F27B169D536A28AFE0CB6002 /* AntigravityBackgroundService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AntigravityBackgroundService.swift; sourceTree = "<group>"; };
 		C25AC387EE20FC4873DF5E39 /* AntigravityQuotaClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AntigravityQuotaClient.swift; sourceTree = "<group>"; };
 		C2B0906A8357F5CE034CF4E7 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		D38251CE6983F5624BD8E6E5 /* AppUpdateChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdateChecker.swift; sourceTree = "<group>"; };
@@ -76,6 +78,7 @@
 			children = (
 				6381260A08CFE9ED56343B0D /* AgentActivityMonitor.swift */,
 				AF6A1D81DB625DAD89592A9E /* AgentDetector.swift */,
+				F27B169D536A28AFE0CB6002 /* AntigravityBackgroundService.swift */,
 				C25AC387EE20FC4873DF5E39 /* AntigravityQuotaClient.swift */,
 				94A858BCAC78743CE717C827 /* AppModel.swift */,
 				D38251CE6983F5624BD8E6E5 /* AppUpdateChecker.swift */,
@@ -260,6 +263,7 @@
 			files = (
 				B899DA3426530BDF9CFC5B05 /* AgentActivityMonitor.swift in Sources */,
 				C045EA2B9666D47379226CCA /* AgentDetector.swift in Sources */,
+				F27B169D536A28AFE0CB6001 /* AntigravityBackgroundService.swift in Sources */,
 				8FF8BE10C17D4A417BE54089 /* AntigravityQuotaClient.swift in Sources */,
 				F0A5EC30AF16A98E47F3823B /* AppModel.swift in Sources */,
 				4F2496BBEF176F4A77649319 /* AppUpdateChecker.swift in Sources */,
@@ -289,7 +293,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = "Reset!";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 20261225;
+				CURRENT_PROJECT_VERSION = 20261225.1;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Resources/Info.plist;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -367,7 +371,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = "Reset!";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 20261225;
+				CURRENT_PROJECT_VERSION = 20261225.1;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Resources/Info.plist;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
